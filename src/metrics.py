@@ -1,184 +1,432 @@
-"""Market revenue breakdown, physical verification checks, and monthly summary aggregation."""
+"""Market revenue decomposition (R0/R1/R2), 4-stage curtailment attribution, rolling gap, and §8 audit."""
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import numpy as np
 import pandas as pd
 
 from src.data_loader import TimeSeriesDataset
 from src.milp_core import DispatchResult
+from src.pricing import compute_market_prices, resolve_bess_physics, resolve_poi_limits
+
+
+# §8 hard acceptance thresholds
+AUDIT_THRESHOLDS = {
+    "max_mip_gap": 0.001,                # <= 0.1%
+    "max_soc_residual_mwh": 1e-5,        # <= 0.00001 MWh
+    "max_power_balance_residual_mw": 1e-5,  # <= 0.00001 MW
+    "power_mutex_tol_mw": 1e-5,          # unified power tolerance for mutex & POI bounds
+    "max_closed_loop_soc_diff_mwh": 1e-5,  # <= 0.00001 MWh
+    "max_rev_recon_diff_eur": 0.01,      # <= 0.01 EUR
+}
+
+
+def compute_rolling_gap(
+    rolling_metrics: Dict[str, Any],
+    full_metrics: Dict[str, Any],
+    full_dispatch: DispatchResult,
+) -> Dict[str, Any]:
+    """Compute §5.5 rolling foresight gap on both total revenue R2 and BESS increment Delta_R_BESS."""
+    r_sum = rolling_metrics["summary"]
+    f_sum = full_metrics["summary"]
+    ref_verified = bool(full_dispatch.all_windows_verified_optimal and full_metrics["audit"]["all_passed"])
+
+    def _gap(val_full: float, val_roll: float) -> tuple[float, Optional[float]]:
+        diff = float(val_full - val_roll)
+        if abs(val_full) < 1e-6:
+            return diff, None
+        return diff, float(diff / abs(val_full) * 100.0)
+
+    r2_diff, r2_pct = _gap(f_sum["r2_hybrid_post_tax_eur"], r_sum["r2_hybrid_post_tax_eur"])
+    bess_diff, bess_pct = _gap(f_sum["delta_r_bess_post_tax_eur"], r_sum["delta_r_bess_post_tax_eur"])
+
+    return {
+        "full_reference_verified": ref_verified,
+        "full_solver_status": full_dispatch.status,
+        "full_max_mip_gap": full_dispatch.max_mip_gap,
+        "r2_full_post_tax_eur": f_sum["r2_hybrid_post_tax_eur"],
+        "r2_rolling_post_tax_eur": r_sum["r2_hybrid_post_tax_eur"],
+        "r2_gap_eur": r2_diff,
+        "r2_gap_pct": r2_pct,
+        "delta_r_bess_full_post_tax_eur": f_sum["delta_r_bess_post_tax_eur"],
+        "delta_r_bess_rolling_post_tax_eur": r_sum["delta_r_bess_post_tax_eur"],
+        "delta_r_bess_gap_eur": bess_diff,
+        "delta_r_bess_gap_pct": bess_pct,
+    }
+
+
+def _run_acceptance_audit(
+    dataset: TimeSeriesDataset,
+    cfg: Dict[str, Any],
+    dispatch: DispatchResult,
+    recomputed_report_rev_eur: float,
+) -> Dict[str, Any]:
+    """Independent §8 physical & solver verification over the stitched committed dispatch."""
+    ts = dispatch.timeseries
+    dt = dataset.dt_hours
+    phys = resolve_bess_physics(cfg)
+    poi = resolve_poi_limits(dataset, cfg)
+    topo = cfg["topology"]
+    topo_mode = phys.topology_mode
+
+    pv_dc = ts["PV_DC_Avail_MW"].to_numpy(dtype=float)
+    x = ts["PV_to_Grid_AC_MW"].to_numpy(dtype=float)
+    z = ts["PV_to_Inv_DC_MW"].to_numpy(dtype=float)
+    y = ts["PV_to_BESS_MW"].to_numpy(dtype=float)
+    c = ts["PV_Curtail_Bus_MW"].to_numpy(dtype=float)
+    m = ts["Grid_to_BESS_AC_MW"].to_numpy(dtype=float)
+    d = ts["BESS_Discharge_AC_MW"].to_numpy(dtype=float)
+    s = ts["POI_Export_AC_MW"].to_numpy(dtype=float)
+    cell_ch = ts["Cell_Charge_MW"].to_numpy(dtype=float)
+    cell_dis = ts["Cell_Discharge_MW"].to_numpy(dtype=float)
+    soc = ts["SOC_MWh"].to_numpy(dtype=float)
+
+    # 1. SOC recursion residual
+    e_prev = np.concatenate([[phys.soc_init_mwh], soc[:-1]])
+    soc_expected = e_prev + (cell_ch - cell_dis) * dt if phys.active else e_prev
+    max_soc_res = float(np.max(np.abs(soc - soc_expected)))
+
+    # 2. Power balance residual (PV balance + POI export definition)
+    if topo_mode == "AC":
+        a_t = np.minimum(
+            float(topo.get("pv_inverter_eff", 0.985)) * pv_dc,
+            float(topo.get("pv_inverter_ac_limit_mw", topo["poi_gen_limit_mw"])),
+        )
+        pv_res = np.abs(x + y + c - a_t)
+    else:
+        pv_res = np.abs(z + y + c - pv_dc)
+        x_res = np.abs(x - phys.eta_inv * z)
+        pv_res = np.maximum(pv_res, x_res)
+    poi_res = np.abs(s - (x + d))
+    max_power_res = float(max(np.max(pv_res), np.max(poi_res)))
+
+    # 3. Mutex & POI limit checks with unified tolerance
+    tol = AUDIT_THRESHOLDS["power_mutex_tol_mw"]
+    simul_bess = int(((cell_ch > tol) & (cell_dis > tol)).sum())
+    simul_poi = int(((s > tol) & (m > tol)).sum())
+    poi_exp_viol = int((s > poi["g_bar"] + tol).sum())
+    poi_imp_viol = int((m > poi["m_bar"] + tol).sum())
+    poi_viol = poi_exp_viol + poi_imp_viol
+
+    # 4. Closed-loop terminal SOC check
+    soc_diff_abs = float(abs(soc[-1] - phys.soc_end_target_mwh)) if phys.active else 0.0
+    if phys.active and phys.soc_end_mode == "equal":
+        closed_loop_ok = soc_diff_abs <= AUDIT_THRESHOLDS["max_closed_loop_soc_diff_mwh"]
+    elif phys.active and phys.soc_end_mode == "min":
+        closed_loop_ok = soc[-1] >= phys.soc_end_target_mwh - AUDIT_THRESHOLDS["max_closed_loop_soc_diff_mwh"]
+    else:
+        closed_loop_ok = True
+
+    # 5. Revenue reconciliation diff (dispatch recomputed vs report summary)
+    rev_diff = float(abs(dispatch.recomputed_net_rev_eur - recomputed_report_rev_eur))
+
+    # 6. MIP gap & solver verification
+    max_gap = dispatch.max_mip_gap
+    mip_gap_ok = bool(
+        dispatch.all_windows_verified_optimal
+        and (max_gap is not None)
+        and (max_gap <= AUDIT_THRESHOLDS["max_mip_gap"] + 1e-9)
+    )
+
+    checks = {
+        "solver_verified_and_mip_gap_ok": mip_gap_ok,
+        "soc_recursion_ok": max_soc_res <= AUDIT_THRESHOLDS["max_soc_residual_mwh"],
+        "power_balance_ok": max_power_res <= AUDIT_THRESHOLDS["max_power_balance_residual_mw"],
+        "bess_mutex_ok": simul_bess == 0,
+        "poi_mutex_ok": simul_poi == 0,
+        "poi_limits_ok": poi_viol == 0,
+        "closed_loop_soc_ok": closed_loop_ok,
+        "revenue_reconciliation_ok": rev_diff <= AUDIT_THRESHOLDS["max_rev_recon_diff_eur"],
+    }
+
+    return {
+        "all_passed": all(checks.values()),
+        "checks": checks,
+        "max_mip_gap": max_gap,
+        "max_soc_residual_mwh": max_soc_res,
+        "max_power_balance_residual_mw": max_power_res,
+        "simul_bess_slots": simul_bess,
+        "simul_poi_slots": simul_poi,
+        "poi_violation_slots": poi_viol,
+        "terminal_soc_diff_mwh": soc_diff_abs,
+        "revenue_reconciliation_diff_eur": rev_diff,
+    }
 
 
 def compute_metrics(
     dataset: TimeSeriesDataset,
     cfg: Dict[str, Any],
-    baseline: Dict[str, Any],
+    baselines: Dict[str, Any],
     dispatch: DispatchResult,
 ) -> Dict[str, Any]:
-    """Compute comprehensive market revenue summary, baseline comparison, and physical audit."""
+    """Compute R0/R1/R2 market revenue summary, 4-stage curtailment attribution, monthly table, and §8 audit."""
     dt = dataset.dt_hours
     ts = dispatch.timeseries
-    base_sum = baseline["summary"]
-    base_ts = baseline["timeseries"]
+    r0_sum = baselines["r0"]["summary"]
+    r0_ts = baselines["r0"]["timeseries"]
+    r1_sum = baselines["r1"]["summary"]
+    r1_ts = baselines["r1"]["timeseries"]
 
-    market = cfg["market"]
-    ivpee = float(market.get("ivpee_rate", 0.07))
-    c_fee = float(market.get("market_fee_eur_mwh", 0.03))
-    c_toll = float(market.get("gen_access_toll_eur_mwh", 0.50))
-    c_grid_chg = float(market.get("grid_charge_tariff_eur_mwh", 0.0))
-
-    bess = cfg["bess"]
-    e_max = float(bess["energy_mwh"])
-    c_deg = float(bess.get("deg_cost_eur_mwh", 0.0))
-    usable_mwh = (float(bess["soc_max"]) - float(bess["soc_min"])) * e_max
-
+    phys = resolve_bess_physics(cfg)
     da = ts["DA_Price_EUR_MWh"].to_numpy(dtype=float)
-    pv_grid = ts["PV_to_Grid_AC_MW"].to_numpy(dtype=float)
-    pv_bess = ts["PV_to_BESS_MW"].to_numpy(dtype=float)
-    pv_curt = ts["PV_Curtail_MW"].to_numpy(dtype=float)
-    grid_ch = ts["Grid_to_BESS_AC_MW"].to_numpy(dtype=float)
-    bess_ch = ts["BESS_Charge_MW"].to_numpy(dtype=float)
-    bess_dis = ts["BESS_Discharge_AC_MW"].to_numpy(dtype=float)
-    poi_exp = ts["POI_Export_AC_MW"].to_numpy(dtype=float)
+    pricing = compute_market_prices(da, dataset.ts_local, cfg["market"])
 
-    # Energy volumes (MWh)
-    pv_avail_mwh = float(np.sum(ts["PV_Avail_MW"].to_numpy(dtype=float)) * dt)
-    pv_to_grid_mwh = float(np.sum(pv_grid) * dt)
-    pv_to_bess_mwh = float(np.sum(pv_bess) * dt)
-    pv_curt_mwh = float(np.sum(pv_curt) * dt)
-    grid_to_bess_mwh = float(np.sum(grid_ch) * dt)
-    bess_charge_mwh = float(np.sum(bess_ch) * dt)
-    bess_discharge_mwh = float(np.sum(bess_dis) * dt)
-    poi_export_mwh = float(np.sum(poi_exp) * dt)
+    x = ts["PV_to_Grid_AC_MW"].to_numpy(dtype=float)
+    z = ts["PV_to_Inv_DC_MW"].to_numpy(dtype=float)
+    y_phys = ts["PV_to_BESS_MW"].to_numpy(dtype=float)
+    y_ac_eq = ts["PV_to_BESS_AC_Equiv_MW"].to_numpy(dtype=float)
+    m = ts["Grid_to_BESS_AC_MW"].to_numpy(dtype=float)
+    d = ts["BESS_Discharge_AC_MW"].to_numpy(dtype=float)
+    s = ts["POI_Export_AC_MW"].to_numpy(dtype=float)
+    cell_ch = ts["Cell_Charge_MW"].to_numpy(dtype=float)
+    cell_dis = ts["Cell_Discharge_MW"].to_numpy(dtype=float)
+    soc = ts["SOC_MWh"].to_numpy(dtype=float)
+    c_deg = float(cfg["bess"].get("deg_cost_eur_mwh", 0.0))
 
-    # Gross revenues and costs (EUR)
-    pv_direct_gross_eur = float(np.sum(pv_grid * da) * dt)
-    bess_dis_gross_eur = float(np.sum(bess_dis * da) * dt)
-    total_export_gross_eur = pv_direct_gross_eur + bess_dis_gross_eur
+    # --- 1. Energy volumes (MWh) ---
+    pv_dc_avail_mwh = float(np.sum(ts["PV_DC_Avail_MW"].to_numpy(dtype=float)) * dt)
+    pv_to_grid_ac_mwh = float(np.sum(x) * dt)
+    pv_to_bess_phys_mwh = float(np.sum(y_phys) * dt)
+    pv_to_bess_ac_equiv_mwh = float(np.sum(y_ac_eq) * dt)
+    grid_to_bess_mwh = float(np.sum(m) * dt)
+    bess_dis_ac_mwh = float(np.sum(d) * dt)
+    cell_ch_mwh = float(np.sum(cell_ch) * dt)
+    cell_dis_mwh = float(np.sum(cell_dis) * dt)
+    poi_export_mwh = float(np.sum(s) * dt)
 
-    ivpee_tax_eur = float(np.sum(np.where(da > 0.0, poi_exp * da * ivpee, 0.0)) * dt)
-    export_fee_eur = float(np.sum(poi_exp * c_fee) * dt)
-    gen_toll_eur = float(np.sum(poi_exp * c_toll) * dt)
+    # Physical losses (§6.2)
+    bess_path_loss_mwh = float(np.sum((y_phys + m - cell_ch) + (cell_dis - d)) * dt)
+    if phys.topology_mode == "DC":
+        pv_direct_inv_loss_mwh = float(np.sum(z - x) * dt)
+    else:
+        eta_pv_inv = float(cfg["topology"].get("pv_inverter_eff", 0.985))
+        pv_direct_inv_loss_mwh = float(np.sum(x * (1.0 / eta_pv_inv - 1.0)) * dt)
 
-    grid_charge_energy_cost_eur = float(np.sum(grid_ch * da) * dt)
-    grid_charge_fee_eur = float(np.sum(grid_ch * (c_fee + c_grid_chg)) * dt)
-    total_grid_charge_cost_eur = grid_charge_energy_cost_eur + grid_charge_fee_eur
+    # --- 2. Four-stage curtailment attribution relative to R1 (§6.2) ---
+    v0 = r1_ts["V0_AC_Potential_MW"].to_numpy(dtype=float)
+    s0 = r1_ts["Export_AC_MW"].to_numpy(dtype=float)
+    k1 = r1_ts["K1_Inv_Clip_MW"].to_numpy(dtype=float)
+    k2 = r1_ts["K2_POI_Limit_MW"].to_numpy(dtype=float)
+    k3 = r1_ts["K3_Grid_Flag_MW"].to_numpy(dtype=float)
+    k4 = r1_ts["K4_Econ_Curt_MW"].to_numpy(dtype=float)
 
-    deg_cost_eur = float(np.sum(bess_dis * c_deg) * dt)
+    k1_reach = np.zeros_like(k1) if phys.topology_mode == "AC" else k1
+    u1 = np.minimum(k1_reach, y_ac_eq)
+    rem = np.maximum(0.0, y_ac_eq - u1)
+    u2 = np.minimum(k2, rem)
+    rem = np.maximum(0.0, rem - u2)
+    u3 = np.minimum(k3, rem)
+    rem = np.maximum(0.0, rem - u3)
+    u4 = np.minimum(k4, rem)
+    y_shift = np.maximum(0.0, y_ac_eq - (u1 + u2 + u3 + u4))
 
-    net_market_rev_eur = (
-        total_export_gross_eur
-        - ivpee_tax_eur
-        - export_fee_eur
-        - gen_toll_eur
-        - total_grid_charge_cost_eur
-        - deg_cost_eur
-    )
+    net_curt_reduction_mw = (x + y_ac_eq) - s0
+    newly_induced_curt_mw = np.maximum(0.0, s0 - (x + y_ac_eq))
 
-    # Comparison vs Pure-PV baseline
-    incremental_net_rev_eur = net_market_rev_eur - base_sum["net_market_rev_eur"]
-    curtailment_reduction_mwh = base_sum["total_curtailment_mwh"] - pv_curt_mwh
+    delta_export_mwh = float(np.sum(s - s0) * dt)
+    delta_net_injection_mwh = delta_export_mwh - grid_to_bess_mwh
 
-    # Cycling metrics
-    equiv_cycles_rated = bess_discharge_mwh / e_max if e_max > 1e-9 else 0.0
-    equiv_cycles_usable = bess_discharge_mwh / usable_mwh if usable_mwh > 1e-9 else 0.0
-    avg_daily_cycles_rated = equiv_cycles_rated / dataset.n_days if dataset.n_days > 0 else 0.0
+    # --- 3. Revenues & costs (EUR, pre-tax and post-tax) ---
+    pv_direct_gross = float(np.sum(x * da) * dt)
+    bess_dis_gross = float(np.sum(d * da) * dt)
+    total_export_gross = pv_direct_gross + bess_dis_gross
 
-    # Physical & mutex audit
-    simul_bess_slots = int(((bess_ch > 1e-5) & (bess_dis > 1e-5)).sum())
-    simul_poi_slots = int(((poi_exp > 1e-5) & (grid_ch > 1e-5)).sum())
+    sell_fee_eur = float(np.sum(s * pricing["sell_fee"]) * dt)
+    gen_toll_eur = float(np.sum(s * pricing["gen_toll"]) * dt)
+    ivpee_tax_eur = float(np.sum(s * pricing["tax_per_mwh"]) * dt)
 
-    # Captured prices
-    captured_price_gross = total_export_gross_eur / poi_export_mwh if poi_export_mwh > 1e-9 else 0.0
-    captured_price_net = net_market_rev_eur / poi_export_mwh if poi_export_mwh > 1e-9 else 0.0
-    avg_grid_charge_price = (
-        total_grid_charge_cost_eur / grid_to_bess_mwh if grid_to_bess_mwh > 1e-9 else 0.0
-    )
-    avg_bess_dis_price = (
-        bess_dis_gross_eur / bess_discharge_mwh if bess_discharge_mwh > 1e-9 else 0.0
-    )
+    grid_chg_energy_eur = float(np.sum(m * da) * dt)
+    grid_chg_fee_eur = float(np.sum(m * (pricing["buy_fee"] + pricing["grid_chg_tariff"])) * dt)
+    total_grid_chg_cost_eur = grid_chg_energy_eur + grid_chg_fee_eur
+    deg_cost_eur = float(np.sum(d * c_deg) * dt)
 
-    # Monthly breakdown table
+    r2_pre_tax = total_export_gross - sell_fee_eur - gen_toll_eur - total_grid_chg_cost_eur - deg_cost_eur
+    r2_post_tax = r2_pre_tax - ivpee_tax_eur
+
+    # Three-way incremental decomposition (§6.1)
+    delta_r_bess_post = r2_post_tax - r1_sum["post_tax_net_rev_eur"]
+    delta_r_topo_post = r1_sum["post_tax_net_rev_eur"] - r0_sum["post_tax_net_rev_eur"]
+    delta_r_total_post = r2_post_tax - r0_sum["post_tax_net_rev_eur"]
+
+    delta_r_bess_pre = r2_pre_tax - r1_sum["pre_tax_net_rev_eur"]
+    delta_r_topo_pre = r1_sum["pre_tax_net_rev_eur"] - r0_sum["pre_tax_net_rev_eur"]
+    delta_r_total_pre = r2_pre_tax - r0_sum["pre_tax_net_rev_eur"]
+
+    # --- 4. Cycling & inventory ---
+    if phys.active and phys.cycle_ref_mwh > 1e-9:
+        cyc_num = cell_dis_mwh if phys.cycle_side == "cell_dc" else bess_dis_ac_mwh
+        equiv_cycles = cyc_num / phys.cycle_ref_mwh
+        avg_daily_cycles = equiv_cycles / dataset.n_days if dataset.n_days > 0 else 0.0
+    else:
+        equiv_cycles = 0.0
+        avg_daily_cycles = 0.0
+
+    soc_start_mwh = phys.soc_init_mwh
+    soc_end_mwh = float(soc[-1]) if len(soc) > 0 else soc_start_mwh
+    delta_soc_mwh = soc_end_mwh - soc_start_mwh
+
+    # --- 5. Monthly summary by Europe/Madrid local month ---
+    local_months = dataset.ts_local.strftime("%Y-%m")
     m_df = pd.DataFrame(
         {
-            "Month": pd.to_datetime(ts["Timestamp"]).dt.strftime("%Y-%m"),
-            "PV_Avail_MWh": ts["PV_Avail_MW"] * dt,
-            "PV_Baseline_Export_MWh": base_ts["PV_Baseline_Export_MW"] * dt,
-            "PV_Baseline_Curt_MWh": base_ts["PV_Baseline_Total_Curt_MW"] * dt,
-            "PV_Baseline_Net_Rev_EUR": base_ts["PV_Baseline_Net_Rev_EUR"],
-            "Hybrid_Export_MWh": ts["POI_Export_AC_MW"] * dt,
-            "PV_to_BESS_MWh": ts["PV_to_BESS_MW"] * dt,
-            "Grid_to_BESS_MWh": ts["Grid_to_BESS_AC_MW"] * dt,
-            "BESS_Discharge_MWh": ts["BESS_Discharge_AC_MW"] * dt,
-            "Hybrid_Curt_MWh": ts["PV_Curtail_MW"] * dt,
-            "Hybrid_Net_Rev_EUR": ts["Slot_Net_Rev_EUR"],
+            "Month": local_months,
+            "PV_DC_Avail_MWh": ts["PV_DC_Avail_MW"].to_numpy(dtype=float) * dt,
+            "R0_Export_MWh": r0_ts["Export_AC_MW"].to_numpy(dtype=float) * dt,
+            "R1_Export_MWh": s0 * dt,
+            "R2_Export_MWh": s * dt,
+            "PV_to_BESS_AC_Equiv_MWh": y_ac_eq * dt,
+            "Grid_to_BESS_MWh": m * dt,
+            "BESS_Discharge_AC_MWh": d * dt,
+            "U1_Inv_Clip_Rec_MWh": u1 * dt,
+            "U2_POI_Lim_Rec_MWh": u2 * dt,
+            "U3_Grid_Flag_Rec_MWh": u3 * dt,
+            "U4_Econ_Curt_Rec_MWh": u4 * dt,
+            "PV_Normal_Shift_MWh": y_shift * dt,
+            "R0_Pre_Tax_EUR": r0_ts["Pre_Tax_Rev_EUR"].to_numpy(dtype=float),
+            "R1_Pre_Tax_EUR": r1_ts["Pre_Tax_Rev_EUR"].to_numpy(dtype=float),
+            "R2_Pre_Tax_EUR": ts["Slot_Pre_Tax_Rev_EUR"].to_numpy(dtype=float),
+            "R0_Post_Tax_EUR": r0_ts["Post_Tax_Rev_EUR"].to_numpy(dtype=float),
+            "R1_Post_Tax_EUR": r1_ts["Post_Tax_Rev_EUR"].to_numpy(dtype=float),
+            "R2_Post_Tax_EUR": ts["Slot_Post_Tax_Rev_EUR"].to_numpy(dtype=float),
         }
     )
-    monthly = m_df.groupby("Month", as_index=False).sum(numeric_only=True)
-    monthly["Incremental_Net_Rev_EUR"] = (
-        monthly["Hybrid_Net_Rev_EUR"] - monthly["PV_Baseline_Net_Rev_EUR"]
-    )
-    monthly["Curtailment_Reduced_MWh"] = (
-        monthly["PV_Baseline_Curt_MWh"] - monthly["Hybrid_Curt_MWh"]
-    )
+    monthly = m_df.groupby("Month", as_index=False, sort=True).sum(numeric_only=True)
+    monthly["Delta_R_BESS_Pre_Tax_EUR"] = monthly["R2_Pre_Tax_EUR"] - monthly["R1_Pre_Tax_EUR"]
+    monthly["Delta_R_Topo_Pre_Tax_EUR"] = monthly["R1_Pre_Tax_EUR"] - monthly["R0_Pre_Tax_EUR"]
+    monthly["Delta_R_Total_Pre_Tax_EUR"] = monthly["R2_Pre_Tax_EUR"] - monthly["R0_Pre_Tax_EUR"]
+    monthly["Delta_R_BESS_Post_Tax_EUR"] = monthly["R2_Post_Tax_EUR"] - monthly["R1_Post_Tax_EUR"]
+    monthly["Delta_R_Topo_Post_Tax_EUR"] = monthly["R1_Post_Tax_EUR"] - monthly["R0_Post_Tax_EUR"]
+    monthly["Delta_R_Total_Post_Tax_EUR"] = monthly["R2_Post_Tax_EUR"] - monthly["R0_Post_Tax_EUR"]
+
+    # --- 6. §8 Independent acceptance audit ---
+    audit = _run_acceptance_audit(dataset, cfg, dispatch, r2_post_tax)
+
+    # Tax metadata
+    mkt = cfg["market"]
+    ivpee_arr = pricing["ivpee_rate"]
+    unique_rates = sorted({round(float(r), 6) for r in ivpee_arr})
 
     summary = {
         "project_name": cfg.get("project", {}).get("name", ""),
-        "topology_mode": str(cfg["topology"]["mode"]).upper(),
+        "topology_mode": phys.topology_mode,
         "charge_mode": str(cfg["charge_mode"]["mode"]).lower(),
+        "timezone": dataset.timezone,
+        "input_start_local": str(dataset.ts_local[0]),
+        "input_end_local": str(dataset.ts_local[-1]),
         "dt_hours": dt,
         "n_slots": dataset.n_slots,
         "n_days": round(dataset.n_days, 4),
-        "poi_gen_limit_mw": float(cfg["topology"]["poi_gen_limit_mw"]),
-        "bess_power_mw": float(bess["power_mw"]),
-        "bess_energy_mwh": e_max,
-        "solver_name": dispatch.solver_name,
-        "solve_mode": dispatch.solve_mode,
+        # Equipment & basis
+        "energy_input_mwh": phys.energy_input_mwh,
+        "energy_basis": phys.energy_basis,
+        "e_rated_mwh": phys.e_rated_mwh,
+        "e_usable_mwh": phys.e_usable_mwh,
+        "power_basis": phys.power_basis,
+        "eta_out": phys.eta_out,
+        "delta_fcr": phys.delta_fcr,
+        "cycle_side": phys.cycle_side,
+        "cycle_basis": phys.cycle_basis,
+        # Tax metadata
+        "ivpee_mode": str(mkt.get("ivpee_mode", "reference_year")).lower(),
+        "ivpee_reference_year": mkt.get("reference_year"),
+        "ivpee_fixed_rate": mkt.get("fixed_ivpee_rate"),
+        "ivpee_rates_applied": ", ".join(f"{r*100:.2f}%" for r in unique_rates),
+        # Solver metadata
+        "solver_requested": dispatch.requested_solver,
+        "solver_backend": dispatch.solver_name,
+        "solver_fallback_reason": dispatch.solver_fallback_reason,
+        "solve_mode_requested": dispatch.solve_mode,
+        "solve_mode_actual": dispatch.actual_solve_mode,
         "solver_status": dispatch.status,
+        "blocks_solved": dispatch.blocks_solved,
+        "lookback_events": dispatch.lookback_events,
+        "used_full_fallback": dispatch.used_full_fallback,
+        "max_mip_gap": dispatch.max_mip_gap,
         "solve_time_sec": round(dispatch.solve_time_sec, 3),
-        # Energy metrics
-        "pv_avail_mwh": pv_avail_mwh,
-        "pv_to_grid_mwh": pv_to_grid_mwh,
-        "pv_to_bess_mwh": pv_to_bess_mwh,
-        "pv_curt_mwh": pv_curt_mwh,
+        "acceptance_audit_passed": audit["all_passed"],
+        # Energy & losses
+        "pv_dc_avail_mwh": pv_dc_avail_mwh,
+        "r0_export_mwh": r0_sum["pv_export_mwh"],
+        "r1_export_mwh": r1_sum["pv_export_mwh"],
+        "r2_poi_export_mwh": poi_export_mwh,
+        "pv_to_grid_ac_mwh": pv_to_grid_ac_mwh,
+        "pv_to_bess_phys_mwh": pv_to_bess_phys_mwh,
+        "pv_to_bess_ac_equiv_mwh": pv_to_bess_ac_equiv_mwh,
         "grid_to_bess_mwh": grid_to_bess_mwh,
-        "bess_charge_mwh": bess_charge_mwh,
-        "bess_discharge_mwh": bess_discharge_mwh,
-        "poi_export_mwh": poi_export_mwh,
-        "curtailment_reduction_mwh": curtailment_reduction_mwh,
+        "bess_discharge_ac_mwh": bess_dis_ac_mwh,
+        "cell_charge_mwh": cell_ch_mwh,
+        "cell_discharge_mwh": cell_dis_mwh,
+        "bess_path_loss_mwh": bess_path_loss_mwh,
+        "pv_direct_inv_loss_mwh": pv_direct_inv_loss_mwh,
+        "delta_export_vs_r1_mwh": delta_export_mwh,
+        "delta_net_injection_vs_r1_mwh": delta_net_injection_mwh,
+        # 4-stage curtailment attribution (AC-equiv MWh vs R1)
+        "u1_inv_clip_recovery_mwh": float(np.sum(u1) * dt),
+        "u2_poi_limit_recovery_mwh": float(np.sum(u2) * dt),
+        "u3_grid_flag_recovery_mwh": float(np.sum(u3) * dt),
+        "u4_econ_curt_recovery_mwh": float(np.sum(u4) * dt),
+        "pv_normal_shift_mwh": float(np.sum(y_shift) * dt),
+        "net_curtailment_reduction_mwh": float(np.sum(net_curt_reduction_mw) * dt),
+        "newly_induced_curtailment_mwh": float(np.sum(newly_induced_curt_mw) * dt),
+        # Inventory & cycles
+        "soc_end_mode": phys.soc_end_mode,
+        "soc_start_mwh": soc_start_mwh,
+        "soc_end_mwh": soc_end_mwh,
+        "delta_soc_mwh": delta_soc_mwh,
+        "equiv_cycles": equiv_cycles,
+        "avg_daily_cycles": avg_daily_cycles,
         # Revenue & cost breakdown (EUR)
-        "baseline_pv_net_rev_eur": base_sum["net_market_rev_eur"],
-        "pv_direct_gross_rev_eur": pv_direct_gross_eur,
-        "bess_discharge_gross_rev_eur": bess_dis_gross_eur,
-        "total_export_gross_rev_eur": total_export_gross_eur,
-        "ivpee_tax_eur": ivpee_tax_eur,
-        "export_market_fee_eur": export_fee_eur,
+        "pv_direct_gross_rev_eur": pv_direct_gross,
+        "bess_discharge_gross_rev_eur": bess_dis_gross,
+        "total_export_gross_rev_eur": total_export_gross,
+        "sell_market_fee_eur": sell_fee_eur,
         "gen_access_toll_eur": gen_toll_eur,
-        "grid_charge_energy_cost_eur": grid_charge_energy_cost_eur,
-        "grid_charge_fee_eur": grid_charge_fee_eur,
-        "total_grid_charge_cost_eur": total_grid_charge_cost_eur,
+        "ivpee_tax_eur": ivpee_tax_eur,
+        "grid_charge_energy_cost_eur": grid_chg_energy_eur,
+        "grid_charge_fee_eur": grid_chg_fee_eur,
+        "total_grid_charge_cost_eur": total_grid_chg_cost_eur,
         "deg_cost_eur": deg_cost_eur,
-        "hybrid_net_market_rev_eur": net_market_rev_eur,
-        "incremental_net_rev_eur": incremental_net_rev_eur,
-        "incremental_rev_pct": (
-            incremental_net_rev_eur / abs(base_sum["net_market_rev_eur"]) * 100.0
-            if abs(base_sum["net_market_rev_eur"]) > 1e-9
-            else 0.0
-        ),
-        # Price & cycling metrics
-        "baseline_captured_price_net_eur_mwh": base_sum["captured_price_net_eur_mwh"],
-        "hybrid_captured_price_gross_eur_mwh": captured_price_gross,
-        "hybrid_captured_price_net_eur_mwh": captured_price_net,
-        "avg_bess_discharge_price_eur_mwh": avg_bess_dis_price,
-        "avg_grid_charge_price_eur_mwh": avg_grid_charge_price,
-        "equiv_cycles_rated": equiv_cycles_rated,
-        "equiv_cycles_usable": equiv_cycles_usable,
-        "avg_daily_cycles_rated": avg_daily_cycles_rated,
-        # Audit
-        "simul_bess_charge_discharge_slots": simul_bess_slots,
-        "simul_poi_export_import_slots": simul_poi_slots,
+        # Three-way increments (Pre-tax & Post-tax)
+        "r0_original_pre_tax_eur": r0_sum["pre_tax_net_rev_eur"],
+        "r1_no_bess_pre_tax_eur": r1_sum["pre_tax_net_rev_eur"],
+        "r2_hybrid_pre_tax_eur": r2_pre_tax,
+        "delta_r_bess_pre_tax_eur": delta_r_bess_pre,
+        "delta_r_topology_pre_tax_eur": delta_r_topo_pre,
+        "delta_r_total_pre_tax_eur": delta_r_total_pre,
+        "r0_original_post_tax_eur": r0_sum["post_tax_net_rev_eur"],
+        "r1_no_bess_post_tax_eur": r1_sum["post_tax_net_rev_eur"],
+        "r2_hybrid_post_tax_eur": r2_post_tax,
+        "delta_r_bess_post_tax_eur": delta_r_bess_post,
+        "delta_r_topology_post_tax_eur": delta_r_topo_post,
+        "delta_r_total_post_tax_eur": delta_r_total_post,
+        # Audit highlights
+        "max_soc_residual_mwh": audit["max_soc_residual_mwh"],
+        "max_power_balance_residual_mw": audit["max_power_balance_residual_mw"],
+        "simul_bess_slots": audit["simul_bess_slots"],
+        "simul_poi_slots": audit["simul_poi_slots"],
+        "poi_violation_slots": audit["poi_violation_slots"],
+        "revenue_reconciliation_diff_eur": audit["revenue_reconciliation_diff_eur"],
     }
 
-    return {"summary": summary, "monthly": monthly, "baseline_summary": base_sum}
+    attribution_ts = pd.DataFrame(
+        {
+            "U1_Inv_Clip_Rec_MW": u1,
+            "U2_POI_Lim_Rec_MW": u2,
+            "U3_Grid_Flag_Rec_MW": u3,
+            "U4_Econ_Curt_Rec_MW": u4,
+            "PV_Normal_Shift_MW": y_shift,
+            "Net_Curt_Reduction_MW": net_curt_reduction_mw,
+            "Newly_Induced_Curt_MW": newly_induced_curt_mw,
+        }
+    )
+
+    return {
+        "summary": summary,
+        "monthly": monthly,
+        "audit": audit,
+        "attribution_ts": attribution_ts,
+        "r0_summary": r0_sum,
+        "r1_summary": r1_sum,
+    }

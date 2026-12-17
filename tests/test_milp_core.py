@@ -1,29 +1,33 @@
-"""Unit tests for Spain Utility-Scale PV + BESS MILP model (v1.0)."""
+"""Comprehensive v1.1 regression & §8 acceptance test suite for Spain Utility-Scale PV + BESS MILP."""
 
 from __future__ import annotations
 
 import copy
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pandas as pd
+import pulp
 import pytest
 
 from scripts.generate_sample_data import generate_sample_csv
-from src.baseline import compute_pv_baseline
-from src.data_loader import load_config, load_timeseries
+from src.baseline import compute_baselines
+from src.data_loader import DataValidationError, load_config, load_timeseries
 from src.input_check import validate_inputs
-from src.metrics import compute_metrics
+from src.metrics import compute_metrics, compute_rolling_gap
 from src.milp_core import solve_dispatch
+from src.pricing import compute_ivpee_rates, resolve_bess_physics
 
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CFG_PATH = ROOT / "config" / "default_config.yaml"
+CATRAL_CFG_PATH = ROOT / "config" / "catral_phase1.yaml"
 
 
 @pytest.fixture
 def sample_dataset(tmp_path: Path):
-    csv_path = generate_sample_csv(tmp_path / "sample_3d.csv", days=3, seed=7)
+    csv_path = generate_sample_csv(tmp_path / "sample_4d.csv", days=4, seed=7)
     return load_timeseries(csv_path)
 
 
@@ -34,156 +38,351 @@ def base_cfg():
 
 @pytest.mark.parametrize("topology", ["AC", "DC"])
 @pytest.mark.parametrize("charge_mode", ["pv_only", "grid_allowed"])
-def test_four_scenarios_optimal_and_physical(sample_dataset, base_cfg, topology, charge_mode):
+def test_four_scenarios_optimal_and_hard_audit(sample_dataset, base_cfg, topology, charge_mode):
     cfg = copy.deepcopy(base_cfg)
     cfg["topology"]["mode"] = topology
     cfg["charge_mode"]["mode"] = charge_mode
-    cfg["solver"]["solve_mode"] = "full"
+    cfg["solver"]["solve_mode"] = "rolling_2d"
 
     report = validate_inputs(sample_dataset, cfg)
     assert report.ok, report.format_text()
 
-    baseline = compute_pv_baseline(sample_dataset, cfg)
+    baselines = compute_baselines(sample_dataset, cfg)
     dispatch = solve_dispatch(sample_dataset, cfg)
-    metrics = compute_metrics(sample_dataset, cfg, baseline, dispatch)
+    metrics = compute_metrics(sample_dataset, cfg, baselines, dispatch)
     s = metrics["summary"]
 
-    assert dispatch.status == "Optimal"
-    # No simultaneous charge/discharge or POI export/import
-    assert s["simul_bess_charge_discharge_slots"] == 0
-    assert s["simul_poi_export_import_slots"] == 0
+    # §8 hard acceptance audit must pass 100%
+    assert metrics["audit"]["all_passed"], metrics["audit"]
+    assert s["acceptance_audit_passed"] is True
 
-    # Hybrid must beat or match pure-PV baseline
-    assert s["hybrid_net_market_rev_eur"] >= s["baseline_pv_net_rev_eur"] - 1e-4
+    # Three-way incremental identity: Delta_Total == Delta_BESS + Delta_Topology
+    assert s["delta_r_total_post_tax_eur"] == pytest.approx(
+        s["delta_r_bess_post_tax_eur"] + s["delta_r_topology_post_tax_eur"], abs=1e-6
+    )
+    assert s["delta_r_total_pre_tax_eur"] == pytest.approx(
+        s["delta_r_bess_pre_tax_eur"] + s["delta_r_topology_pre_tax_eur"], abs=1e-6
+    )
 
-    # PV-only mode must strictly prohibit grid charging
+    # 4-stage curtailment attribution non-overlapping identity: U1+U2+U3+U4+Shift == PV_to_BESS_AC_equiv
+    u_sum = (
+        s["u1_inv_clip_recovery_mwh"]
+        + s["u2_poi_limit_recovery_mwh"]
+        + s["u3_grid_flag_recovery_mwh"]
+        + s["u4_econ_curt_recovery_mwh"]
+        + s["pv_normal_shift_mwh"]
+    )
+    assert u_sum == pytest.approx(s["pv_to_bess_ac_equiv_mwh"], abs=1e-5)
+    if topology == "AC":
+        assert s["u1_inv_clip_recovery_mwh"] == pytest.approx(0.0, abs=1e-9)
+
     if charge_mode == "pv_only":
         assert s["grid_to_bess_mwh"] == pytest.approx(0.0, abs=1e-6)
 
-    # SOC bounds and terminal SOC closure
-    ts = dispatch.timeseries
-    e_max = cfg["bess"]["energy_mwh"]
-    assert ts["SOC_MWh"].min() >= cfg["bess"]["soc_min"] * e_max - 1e-5
-    assert ts["SOC_MWh"].max() <= cfg["bess"]["soc_max"] * e_max + 1e-5
-    assert ts["SOC_MWh"].iloc[-1] >= cfg["bess"]["soc_init"] * e_max - 1e-5
-
-    # Mandatory curtailment flag slots must have zero POI export
-    curt_mask = ts["Curtail_Grid_Flag"] == 1
-    if curt_mask.any():
-        assert ts.loc[curt_mask, "POI_Export_AC_MW"].max() <= 1e-6
-
-    # Objective matches recomputed net market revenue
-    assert dispatch.objective_eur == pytest.approx(s["hybrid_net_market_rev_eur"], rel=1e-5, abs=1e-2)
-
 
 @pytest.mark.parametrize("topology", ["AC", "DC"])
-def test_grid_allowed_dominates_pv_only(sample_dataset, base_cfg, topology):
-    cfg_pv = copy.deepcopy(base_cfg)
-    cfg_pv["topology"]["mode"] = topology
-    cfg_pv["charge_mode"]["mode"] = "pv_only"
-    cfg_pv["solver"]["solve_mode"] = "full"
+def test_zero_bess_gives_zero_bess_increment(sample_dataset, base_cfg, topology):
+    cfg = copy.deepcopy(base_cfg)
+    cfg["topology"]["mode"] = topology
+    cfg["bess"]["energy_mwh"] = 0.0
+    cfg["bess"]["power_mw"] = 0.0
+    if topology == "DC":
+        # Different inverter efficiency than original_plant so Delta_Topology != 0 while Delta_BESS == 0
+        cfg["topology"]["shared_inverter_eff"] = 0.96
 
-    cfg_grid = copy.deepcopy(cfg_pv)
-    cfg_grid["charge_mode"]["mode"] = "grid_allowed"
+    baselines = compute_baselines(sample_dataset, cfg)
+    dispatch = solve_dispatch(sample_dataset, cfg)
+    metrics = compute_metrics(sample_dataset, cfg, baselines, dispatch)
+    s = metrics["summary"]
 
-    res_pv = solve_dispatch(sample_dataset, cfg_pv)
-    res_grid = solve_dispatch(sample_dataset, cfg_grid)
-    assert res_grid.objective_eur >= res_pv.objective_eur - 1e-3
+    assert metrics["audit"]["all_passed"]
+    assert s["delta_r_bess_post_tax_eur"] == pytest.approx(0.0, abs=1e-5)
+    assert s["delta_r_bess_pre_tax_eur"] == pytest.approx(0.0, abs=1e-5)
+    if topology == "DC":
+        assert abs(s["delta_r_topology_post_tax_eur"]) > 1.0
 
 
-def test_negative_price_curtailment_and_no_phantom_arbitrage(tmp_path: Path, base_cfg):
-    # 4 hours all at -20 EUR/MWh, followed by 4 hours at +100 EUR/MWh
-    ts = pd.date_range("2026-05-01 00:00:00", periods=8, freq="1h")
+def test_over_permit_truncation_and_pv_only_positive_demand(tmp_path: Path, base_cfg):
+    ts = pd.date_range("2026-04-01T00:00:00Z", periods=24, freq="1h")
     df = pd.DataFrame(
         {
-            "Timestamp": ts,
-            "PV_Avail_MW": [10.0, 10.0, 10.0, 10.0, 0.0, 0.0, 0.0, 0.0],
-            "DA_Price_EUR_MWh": [-20.0, -20.0, -20.0, -20.0, 100.0, 100.0, 100.0, 100.0],
+            "Timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "PV_DC_Avail_MW": [0.0] * 6 + [60.0] * 12 + [0.0] * 6,
+            "DA_Price_EUR_MWh": [10.0] * 6 + [50.0] * 12 + [90.0] * 6,
+            "POI_Gen_Limit_MW": [80.0] * 24,  # exceeds 50 MW permit -> warning + truncate
+            "POI_Dem_Limit_MW": [30.0] * 24,  # positive demand under pv_only -> warning + 0
         }
     )
-    csv_path = tmp_path / "neg_price.csv"
+    csv_path = tmp_path / "over_permit.csv"
     df.to_csv(csv_path, index=False)
     ds = load_timeseries(csv_path)
 
     cfg = copy.deepcopy(base_cfg)
-    cfg["topology"]["mode"] = "AC"
+    cfg["charge_mode"]["mode"] = "pv_only"
+    report = validate_inputs(ds, cfg)
+    assert report.ok
+    assert any("exceeds permit poi_gen_limit_mw" in w for w in report.warnings)
+    assert any("pv_only" in w for w in report.warnings)
+
+    baselines = compute_baselines(ds, cfg)
+    dispatch = solve_dispatch(ds, cfg)
+    metrics = compute_metrics(ds, cfg, baselines, dispatch)
+    assert metrics["audit"]["all_passed"]
+    assert metrics["summary"]["grid_to_bess_mwh"] == pytest.approx(0.0, abs=1e-6)
+    assert dispatch.timeseries["POI_Export_AC_MW"].max() <= cfg["topology"]["poi_gen_limit_mw"] + 1e-5
+
+
+def test_negative_price_terminal_closed_vs_open(tmp_path: Path, base_cfg):
+    # Audit counterexample: 2 hours with no PV, prices 0 and -50 EUR/MWh, grid_allowed
+    ts = pd.date_range("2026-04-01T00:00:00Z", periods=2, freq="1h")
+    df = pd.DataFrame(
+        {
+            "Timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "PV_DC_Avail_MW": [0.0, 0.0],
+            "DA_Price_EUR_MWh": [0.0, -50.0],
+        }
+    )
+    csv_path = tmp_path / "neg_term.csv"
+    df.to_csv(csv_path, index=False)
+    ds = load_timeseries(csv_path)
+
+    # Default closed loop (e_0 = e_T = soc_min * E): cannot hoard inventory at terminal
+    cfg_closed = copy.deepcopy(base_cfg)
+    cfg_closed["charge_mode"]["mode"] = "grid_allowed"
+    cfg_closed["bess"]["soc_end_mode"] = "equal"
+    res_closed = solve_dispatch(ds, cfg_closed)
+    met_closed = compute_metrics(ds, cfg_closed, compute_baselines(ds, cfg_closed), res_closed)
+    assert met_closed["audit"]["all_passed"]
+    assert met_closed["summary"]["delta_soc_mwh"] == pytest.approx(0.0, abs=1e-6)
+
+    # Open terminal explicitly discloses inventory increase delta_soc_mwh > 0
+    cfg_open = copy.deepcopy(cfg_closed)
+    cfg_open["bess"]["soc_end_mode"] = "free"
+    res_open = solve_dispatch(ds, cfg_open)
+    met_open = compute_metrics(ds, cfg_open, compute_baselines(ds, cfg_open), res_open)
+    assert met_open["audit"]["all_passed"]
+    assert met_open["summary"]["delta_soc_mwh"] > 10.0
+
+
+def test_cross_month_no_pv_and_end_curtailment_lookback(tmp_path: Path, base_cfg):
+    # 4 days: Day 1 sunny (charges high), Day 2 high morning price + evening charge,
+    # Day 3-4: mandatory grid curtailment flag = 1 so BESS cannot discharge on Day 3-4!
+    # With rolling_2d (Day 1+2 doesn't see Day 3-4 curtailment), Day 2 might end with high SOC,
+    # triggering backward lookback when Day 3+4 hits terminal e_T = soc_min!
+    ts = pd.date_range("2026-01-30T00:00:00Z", periods=96, freq="1h")
+    hours = ts.tz_convert("Europe/Madrid").hour.to_numpy()
+    day_idx = np.arange(96) // 24
+    pv = np.where((day_idx <= 1) & (hours >= 9) & (hours <= 16), 30.0, 0.0)
+    price = np.where((hours >= 19) & (hours <= 22), 120.0, np.where((hours >= 11) & (hours <= 15), 5.0, 40.0))
+    # Force Day 2 late night charging by setting cheap price at hour 22-23 of Day 2, and full curtailment on Day 3-4
+    price[(day_idx == 1) & (hours >= 20)] = -30.0
+    curt_flag = np.where(day_idx >= 2, 1, 0)
+
+    df = pd.DataFrame(
+        {
+            "Timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "PV_DC_Avail_MW": pv,
+            "DA_Price_EUR_MWh": price,
+            "Curtail_Grid_Flag": curt_flag,
+        }
+    )
+    csv_path = tmp_path / "lookback.csv"
+    df.to_csv(csv_path, index=False)
+    ds = load_timeseries(csv_path)
+
+    cfg = copy.deepcopy(base_cfg)
     cfg["charge_mode"]["mode"] = "grid_allowed"
-    cfg["solver"]["solve_mode"] = "full"
+    cfg["solver"]["solve_mode"] = "rolling_2d"
 
-    baseline = compute_pv_baseline(ds, cfg)
-    # Pure PV must curtail all 4 negative-price hours -> 0 revenue, 0 export
-    assert baseline["summary"]["pv_export_mwh"] == pytest.approx(0.0, abs=1e-6)
-    assert baseline["summary"]["net_market_rev_eur"] == pytest.approx(0.0, abs=1e-6)
-
-    dispatch = solve_dispatch(ds, cfg)
-    metrics = compute_metrics(ds, cfg, baseline, dispatch)
-    # Must not simultaneously charge and discharge during negative prices
-    assert metrics["summary"]["simul_bess_charge_discharge_slots"] == 0
-    assert metrics["summary"]["simul_poi_export_import_slots"] == 0
-    # Must earn strongly positive revenue by charging at -20 and discharging at +100
-    assert metrics["summary"]["hybrid_net_market_rev_eur"] > 0.0
+    res = solve_dispatch(ds, cfg)
+    met = compute_metrics(ds, cfg, compute_baselines(ds, cfg), res)
+    assert met["audit"]["all_passed"], met["audit"]
+    assert met["summary"]["delta_soc_mwh"] == pytest.approx(0.0, abs=1e-5)
+    assert res.lookback_events >= 1 or res.used_full_fallback
 
 
-def test_dc_coupling_clipping_recovery(tmp_path: Path, base_cfg):
-    # PV DC is 65 MW while shared inverter AC limit is 50 MW -> pure PV clips >14 MW DC
-    ts = pd.date_range("2026-06-01 10:00:00", periods=6, freq="1h")
+def test_energy_and_power_bases_and_cycle_bases(tmp_path: Path):
+    # Catral 7 MWh check: rated_cell_dc -> 5.152 MWh AC; deliverable_ac -> 7.000 MWh AC
+    cfg_catral = load_config(CATRAL_CFG_PATH)
+    cfg_catral["bess"]["delta_fcr"] = 0.0
+    cfg_catral["bess"]["max_daily_cycles"] = 1.0
+    cfg_catral["charge_mode"]["mode"] = "grid_allowed"
+    cfg_catral["charge_mode"]["poi_dem_permit_mw"] = 3.5
+    cfg_catral["charge_mode"]["poi_dem_default_mw"] = 3.5
+    cfg_catral["solver"]["solve_mode"] = "full"
+
+    ts = pd.date_range("2026-04-01T00:00:00Z", periods=8, freq="1h")
     df = pd.DataFrame(
         {
-            "Timestamp": ts,
-            "PV_Avail_MW": [65.0, 65.0, 65.0, 0.0, 0.0, 0.0],
-            "DA_Price_EUR_MWh": [30.0, 30.0, 30.0, 120.0, 120.0, 120.0],
+            "Timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "PV_DC_Avail_MW": [0.0] * 8,
+            "DA_Price_EUR_MWh": [1.0, 1.0, 1.0, 1.0, 200.0, 200.0, 200.0, 200.0],
         }
     )
-    csv_path = tmp_path / "dc_clip.csv"
+    csv_path = tmp_path / "cycle_test.csv"
     df.to_csv(csv_path, index=False)
     ds = load_timeseries(csv_path)
 
-    cfg = copy.deepcopy(base_cfg)
-    cfg["topology"]["mode"] = "DC"
-    cfg["topology"]["poi_gen_limit_mw"] = 50.0
-    cfg["topology"]["inverter_ac_limit_mw"] = 50.0
-    cfg["bess"]["soc_init"] = 0.20
-    cfg["charge_mode"]["mode"] = "pv_only"
-    cfg["solver"]["solve_mode"] = "full"
+    # 1) rated_cell_dc: 7 MWh * 0.8 * 0.92 = 5.152 MWh AC, exactly 1.00 usable cell_dc cycle
+    res_rated = solve_dispatch(ds, cfg_catral)
+    met_rated = compute_metrics(ds, cfg_catral, compute_baselines(ds, cfg_catral), res_rated)
+    assert met_rated["summary"]["bess_discharge_ac_mwh"] == pytest.approx(5.152, abs=1e-3)
+    assert met_rated["summary"]["equiv_cycles"] == pytest.approx(1.0, abs=1e-4)
 
-    baseline = compute_pv_baseline(ds, cfg)
-    assert baseline["summary"]["tech_curtailment_mwh"] > 30.0
+    # 2) deliverable_ac: 7 MWh AC deliverable -> discharges exactly 7.0 MWh AC
+    cfg_deliv = copy.deepcopy(cfg_catral)
+    cfg_deliv["bess"]["energy_basis"] = "deliverable_ac"
+    cfg_deliv["bess"]["cycle_side"] = "ac_export"
+    res_deliv = solve_dispatch(ds, cfg_deliv)
+    met_deliv = compute_metrics(ds, cfg_deliv, compute_baselines(ds, cfg_deliv), res_deliv)
+    assert met_deliv["summary"]["bess_discharge_ac_mwh"] == pytest.approx(7.0, abs=1e-3)
+    assert met_deliv["summary"]["equiv_cycles"] == pytest.approx(1.0, abs=1e-4)
 
-    dispatch = solve_dispatch(ds, cfg)
-    metrics = compute_metrics(ds, cfg, baseline, dispatch)
-    # DC-coupled BESS should recover clipped DC energy and reduce curtailment to ~0
-    assert metrics["summary"]["curtailment_reduction_mwh"] > 30.0
-    assert metrics["summary"]["pv_curt_mwh"] < 1e-4
+    # 3) DC power_basis conversion check
+    for pb in ["pcs_ac", "bus_dc", "battery_dc"]:
+        cfg_dc = copy.deepcopy(cfg_catral)
+        cfg_dc["topology"]["mode"] = "DC"
+        cfg_dc["bess"]["power_basis"] = pb
+        phys = resolve_bess_physics(cfg_dc)
+        assert phys.active
+        res_dc = solve_dispatch(ds, cfg_dc)
+        assert res_dc.all_windows_verified_optimal
 
 
-def test_monthly_rolling_cross_month_continuity(tmp_path: Path, base_cfg):
-    # Span across April 30 -> May 2 (2 calendar months, 1h resolution)
-    ts = pd.date_range("2026-04-30 00:00:00", periods=72, freq="1h")
-    hours = ts.hour.to_numpy(dtype=float)
-    pv = np.maximum(0.0, 45.0 * np.sin((hours - 6) / 12.0 * np.pi))
-    pv[(hours < 6) | (hours > 18)] = 0.0
-    price = np.where((hours >= 11) & (hours <= 15), 5.0, np.where((hours >= 19) & (hours <= 22), 110.0, 45.0))
-    df = pd.DataFrame({"Timestamp": ts, "PV_Avail_MW": pv, "DA_Price_EUR_MWh": price})
-    csv_path = tmp_path / "cross_month.csv"
-    df.to_csv(csv_path, index=False)
-    ds = load_timeseries(csv_path)
-
-    cfg = copy.deepcopy(base_cfg)
-    cfg["topology"]["mode"] = "AC"
-    cfg["charge_mode"]["mode"] = "pv_only"
-    cfg["solver"]["solve_mode"] = "monthly"
-
-    dispatch = solve_dispatch(ds, cfg)
-    assert dispatch.blocks_solved == 2
-    assert dispatch.status == "Optimal"
-
-    # Check SOC continuity at the month boundary (index 23 -> 24)
-    ts_df = dispatch.timeseries
-    eta_ch = cfg["bess"]["eta_ch"]
-    eta_dis = cfg["bess"]["eta_dis"]
-    expected_soc_24 = (
-        ts_df["SOC_MWh"].iloc[23]
-        + eta_ch * ts_df["BESS_Charge_MW"].iloc[24]
-        - (1.0 / eta_dis) * ts_df["BESS_Discharge_AC_MW"].iloc[24]
+def test_ivpee_modes_2026_quarterly_cross_year_and_pre2026_rejection(tmp_path: Path, base_cfg):
+    # Dates spanning 2026 Q1, Q2, Q3, Q4, 2027, 2028
+    ts_local = pd.DatetimeIndex(
+        [
+            pd.Timestamp("2026-02-15 12:00", tz="Europe/Madrid"),
+            pd.Timestamp("2026-05-15 12:00", tz="Europe/Madrid"),
+            pd.Timestamp("2026-08-15 12:00", tz="Europe/Madrid"),
+            pd.Timestamp("2026-11-15 12:00", tz="Europe/Madrid"),
+            pd.Timestamp("2027-06-15 12:00", tz="Europe/Madrid"),
+            pd.Timestamp("2028-06-15 12:00", tz="Europe/Madrid"),
+        ]
     )
-    assert ts_df["SOC_MWh"].iloc[24] == pytest.approx(expected_soc_24, abs=1e-5)
+    rates = compute_ivpee_rates(ts_local, {"ivpee_mode": "calendar"})
+    np.testing.assert_allclose(rates, [0.063, 0.0, 0.049, 0.042, 0.035, 0.0], atol=1e-9)
+
+    # Historical 2024 timestamps mapped to reference_year=2026
+    ts_2024 = pd.DatetimeIndex(
+        [
+            pd.Timestamp("2024-01-10 12:00", tz="Europe/Madrid"),
+            pd.Timestamp("2024-04-10 12:00", tz="Europe/Madrid"),
+        ]
+    )
+    rates_ref = compute_ivpee_rates(ts_2024, {"ivpee_mode": "reference_year", "reference_year": 2026})
+    np.testing.assert_allclose(rates_ref, [0.063, 0.0], atol=1e-9)
+
+    # Fixed override
+    rates_fix = compute_ivpee_rates(ts_2024, {"ivpee_mode": "fixed", "fixed_ivpee_rate": 0.07})
+    np.testing.assert_allclose(rates_fix, [0.07, 0.07], atol=1e-9)
+
+    # Calendar mode must reject pre-2026 timestamps
+    with pytest.raises(ValueError, match="2024"):
+        compute_ivpee_rates(ts_2024, {"ivpee_mode": "calendar"})
+
+
+def test_dst_92_96_100_slot_days_and_utc_validation(tmp_path: Path, base_cfg):
+    # Spring DST in Madrid: 2026-03-29 has 92 slots (23h); 2-day window (29+30) = 188 slots
+    spring_csv = generate_sample_csv(tmp_path / "spring_dst.csv", start_local="2026-03-29 00:00:00", days=3, seed=1)
+    ds_spring = load_timeseries(spring_csv)
+    cfg = copy.deepcopy(base_cfg)
+    cfg["solver"]["solve_mode"] = "rolling_2d"
+    res_spring = solve_dispatch(ds_spring, cfg)
+    assert res_spring.window_logs[0].n_commit_slots == 92
+    assert res_spring.window_logs[0].n_window_slots == 188
+    assert compute_metrics(ds_spring, cfg, compute_baselines(ds_spring, cfg), res_spring)["audit"]["all_passed"]
+
+    # Autumn DST in Madrid: 2026-10-25 has 100 slots (25h); 2-day window (25+26) = 196 slots
+    autumn_csv = generate_sample_csv(tmp_path / "autumn_dst.csv", start_local="2026-10-25 00:00:00", days=3, seed=2)
+    ds_autumn = load_timeseries(autumn_csv)
+    res_autumn = solve_dispatch(ds_autumn, cfg)
+    assert res_autumn.window_logs[0].n_commit_slots == 100
+    assert res_autumn.window_logs[0].n_window_slots == 196
+    assert compute_metrics(ds_autumn, cfg, compute_baselines(ds_autumn, cfg), res_autumn)["audit"]["all_passed"]
+
+    # UTC gap must raise DataValidationError
+    df_gap = pd.read_csv(spring_csv).drop(index=5).reset_index(drop=True)
+    gap_csv = tmp_path / "gap.csv"
+    df_gap.to_csv(gap_csv, index=False)
+    with pytest.raises(DataValidationError, match="UTC continuity gaps"):
+        load_timeseries(gap_csv)
+
+    # Duplicate timestamp must raise DataValidationError
+    df_dup = pd.read_csv(spring_csv)
+    df_dup.loc[3, "Timestamp"] = df_dup.loc[2, "Timestamp"]
+    dup_csv = tmp_path / "dup.csv"
+    df_dup.to_csv(dup_csv, index=False)
+    with pytest.raises(DataValidationError, match="strictly increasing"):
+        load_timeseries(dup_csv)
+
+
+def test_solver_timeout_unverified_cbc_and_near_zero_rolling_gap(tmp_path: Path, base_cfg):
+    csv_path = generate_sample_csv(tmp_path / "small.csv", days=3, seed=9)
+    ds = load_timeseries(csv_path)
+
+    # 1) Simulate timeout-feasible (status=Optimal, sol_status=IntegerFeasible) -> must NOT pass verification
+    def _fake_timeout_solve(prob, solver):
+        prob.solve(solver)
+        prob.sol_status = pulp.LpSolutionIntegerFeasible
+
+    cfg = copy.deepcopy(base_cfg)
+    cfg["solver"]["solve_mode"] = "full"
+    with mock.patch("src.milp_core._solve_pulp_problem", side_effect=_fake_timeout_solve):
+        res_to = solve_dispatch(ds, cfg)
+        met_to = compute_metrics(ds, cfg, compute_baselines(ds, cfg), res_to)
+        assert res_to.all_windows_verified_optimal is False
+        assert met_to["audit"]["all_passed"] is False
+
+    # 2) CBC backend execution
+    cfg_cbc = copy.deepcopy(base_cfg)
+    cfg_cbc["solver"]["name"] = "cbc"
+    cfg_cbc["solver"]["solve_mode"] = "full"
+    res_cbc = solve_dispatch(ds, cfg_cbc)
+    assert res_cbc.solver_name == "cbc"
+    assert res_cbc.all_windows_verified_optimal is True
+
+    # 3) Rolling gap with near-zero denominator -> pct is None
+    zero_df = pd.DataFrame(
+        {
+            "Timestamp": pd.date_range("2026-04-01T00:00:00Z", periods=24, freq="1h").strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "PV_DC_Avail_MW": [0.0] * 24,
+            "DA_Price_EUR_MWh": [0.0] * 24,
+        }
+    )
+    z_csv = tmp_path / "zero.csv"
+    zero_df.to_csv(z_csv, index=False)
+    ds_z = load_timeseries(z_csv)
+    b_z = compute_baselines(ds_z, cfg)
+    r_roll = solve_dispatch(ds_z, cfg, solve_mode_override="rolling_2d")
+    r_full = solve_dispatch(ds_z, cfg, solve_mode_override="full")
+    gap = compute_rolling_gap(
+        compute_metrics(ds_z, cfg, b_z, r_roll),
+        compute_metrics(ds_z, cfg, b_z, r_full),
+        r_full,
+    )
+    assert gap["r2_gap_pct"] is None
+    assert gap["delta_r_bess_gap_pct"] is None
+
+
+def test_catral_phase1_config_smoke(tmp_path: Path):
+    cfg = load_config(CATRAL_CFG_PATH)
+    csv_path = generate_sample_csv(
+        tmp_path / "catral_7d.csv",
+        days=7,
+        seed=11,
+        pv_dc_peak_mw=4.17,
+        poi_gen_mw=3.5,
+        poi_dem_mw=0.0,
+    )
+    ds = load_timeseries(csv_path)
+    report = validate_inputs(ds, cfg)
+    assert report.ok, report.format_text()
+
+    baselines = compute_baselines(ds, cfg)
+    dispatch = solve_dispatch(ds, cfg)
+    metrics = compute_metrics(ds, cfg, baselines, dispatch)
+    assert metrics["audit"]["all_passed"], metrics["audit"]
+    assert metrics["summary"]["grid_to_bess_mwh"] == pytest.approx(0.0, abs=1e-6)
+    assert metrics["summary"]["delta_r_bess_post_tax_eur"] >= 0.0

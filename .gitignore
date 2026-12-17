@@ -11,6 +11,7 @@ output/
 outputs/
 *.log
 .pytest_cache/
+pytest-of-*/
 
 # Office temporary files
 ~$*.xlsx

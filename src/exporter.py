@@ -1,10 +1,11 @@
-"""Excel and JSON exporters for Spain Utility-Scale PV + BESS MILP results."""
+"""Excel and JSON exporters for Spain Utility-Scale PV + BESS MILP v1.1."""
 
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
@@ -22,13 +23,22 @@ def _flatten_dict(d: Dict[str, Any], prefix: str = "") -> List[Dict[str, Any]]:
     return rows
 
 
+def _strip_tz_for_excel(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    for col in out.columns:
+        if isinstance(out[col].dtype, pd.DatetimeTZDtype):
+            out[col] = out[col].astype(str)
+    return out
+
+
 def export_run_results(
     output_dir: str | Path,
     run_label: str,
     cfg: Dict[str, Any],
-    baseline: Dict[str, Any],
+    baselines: Dict[str, Any],
     dispatch: DispatchResult,
     metrics: Dict[str, Any],
+    rolling_gap: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """Export single-scenario Excel workbook and JSON summary."""
     out_dir = Path(output_dir)
@@ -37,40 +47,52 @@ def export_run_results(
     xlsx_path = out_dir / f"{run_label}_results.xlsx"
     json_path = out_dir / f"{run_label}_summary.json"
 
-    summary_rows = [{"Metric": k, "Value": v} for k, v in metrics["summary"].items()]
-    summary_df = pd.DataFrame(summary_rows)
+    summary_df = pd.DataFrame([{"Metric": k, "Value": v} for k, v in metrics["summary"].items()])
+    audit_rows = [
+        {"Check": k, "Passed": v} for k, v in metrics["audit"]["checks"].items()
+    ] + [
+        {"Check": k, "Passed": v}
+        for k, v in metrics["audit"].items()
+        if k not in {"checks"}
+    ]
+    audit_df = pd.DataFrame(audit_rows)
 
-    base_rows = [{"Metric": k, "Value": v} for k, v in baseline["summary"].items()]
-    base_df = pd.DataFrame(base_rows)
-
+    win_log_df = pd.DataFrame([asdict(w) for w in dispatch.window_logs])
     cfg_df = pd.DataFrame(_flatten_dict(cfg))
 
-    # Merge baseline export/curt/rev alongside hybrid dispatch for easy slot-by-slot comparison
     merged_ts = dispatch.timeseries.copy()
-    base_ts = baseline["timeseries"]
-    for col in [
-        "PV_Baseline_Export_MW",
-        "PV_Baseline_Tech_Curt_MW",
-        "PV_Baseline_Econ_Curt_MW",
-        "PV_Baseline_Net_Rev_EUR",
-    ]:
-        merged_ts[col] = base_ts[col].values
+    r0_ts = baselines["r0"]["timeseries"]
+    r1_ts = baselines["r1"]["timeseries"]
+    merged_ts["R0_Export_AC_MW"] = r0_ts["Export_AC_MW"].values
+    merged_ts["R0_Post_Tax_Rev_EUR"] = r0_ts["Post_Tax_Rev_EUR"].values
+    merged_ts["R1_Export_AC_MW"] = r1_ts["Export_AC_MW"].values
+    merged_ts["R1_Post_Tax_Rev_EUR"] = r1_ts["Post_Tax_Rev_EUR"].values
+    for col in metrics["attribution_ts"].columns:
+        merged_ts[col] = metrics["attribution_ts"][col].values
 
     with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
         summary_df.to_excel(writer, sheet_name="Market_Summary", index=False)
         metrics["monthly"].to_excel(writer, sheet_name="Monthly_Summary", index=False)
-        base_df.to_excel(writer, sheet_name="PV_Baseline_Summary", index=False)
-        merged_ts.to_excel(writer, sheet_name="Dispatch_Timeseries", index=False)
+        audit_df.to_excel(writer, sheet_name="Acceptance_Audit", index=False)
+        if rolling_gap is not None:
+            gap_df = pd.DataFrame([{"Metric": k, "Value": v} for k, v in rolling_gap.items()])
+            gap_df.to_excel(writer, sheet_name="Rolling_vs_Full", index=False)
+        _strip_tz_for_excel(merged_ts).to_excel(writer, sheet_name="Dispatch_Timeseries", index=False)
+        win_log_df.to_excel(writer, sheet_name="Solver_Window_Log", index=False)
         cfg_df.to_excel(writer, sheet_name="Config_Parameters", index=False)
 
     payload = {
         "run_label": run_label,
         "summary": metrics["summary"],
-        "baseline_summary": baseline["summary"],
+        "audit": metrics["audit"],
+        "rolling_gap": rolling_gap,
+        "r0_summary": baselines["r0"]["summary"],
+        "r1_summary": baselines["r1"]["summary"],
+        "window_logs": [asdict(w) for w in dispatch.window_logs],
         "config": cfg,
     }
     with json_path.open("w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
+        json.dump(payload, f, ensure_ascii=False, indent=2, default=str)
 
     return {"excel": str(xlsx_path), "json": str(json_path)}
 

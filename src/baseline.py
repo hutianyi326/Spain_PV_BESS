@@ -1,4 +1,4 @@
-"""Pure-PV baseline (no BESS) market revenue calculator for Spain utility-scale PV."""
+"""Pure-PV counterfactual baselines (R0: original plant, R1: target topology without BESS) & 4-stage curtailment."""
 
 from __future__ import annotations
 
@@ -8,112 +8,141 @@ import numpy as np
 import pandas as pd
 
 from src.data_loader import TimeSeriesDataset
+from src.pricing import compute_market_prices, resolve_poi_limits
 
 
-def compute_effective_export_price(
-    da_price: np.ndarray,
-    ivpee_rate: float,
-    market_fee: float,
-    gen_access_toll: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return (after_tax_da_price, net_export_price) arrays in EUR/MWh.
-
-    IVPEE applies only to positive wholesale revenues; negative prices are not tax-credited.
-    """
-    da = np.asarray(da_price, dtype=float)
-    after_tax_da = np.where(da > 0.0, (1.0 - ivpee_rate) * da, da)
-    net_export = after_tax_da - market_fee - gen_access_toll
-    return after_tax_da, net_export
-
-
-def compute_pv_baseline(dataset: TimeSeriesDataset, cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """Compute optimal pure-PV (without BESS) dispatch and market revenue."""
+def _eval_no_bess_plant(
+    dataset: TimeSeriesDataset,
+    cfg: Dict[str, Any],
+    topo_mode: str,
+    eta_p: float,
+    inv_ac_limit_mw: float,
+    poi_gen_permit_mw: float,
+) -> Dict[str, Any]:
+    """Evaluate a no-BESS PV plant from shared DC unclipped availability D_t."""
     df = dataset.df
     dt = dataset.dt_hours
 
-    topo = cfg["topology"]
-    topo_mode = str(topo["mode"]).upper()
-    poi_gen = float(topo["poi_gen_limit_mw"])
-    inv_ac = poi_gen if topo.get("inverter_ac_limit_mw") is None else float(topo["inverter_ac_limit_mw"])
-    eta_inv = float(topo.get("inverter_eff", 0.985))
+    pv_dc = np.clip(df["PV_DC_Avail_MW"].to_numpy(dtype=float), 0.0, None)
+    da = df["DA_Price_EUR_MWh"].to_numpy(dtype=float)
+    pricing = compute_market_prices(da, dataset.ts_local, cfg["market"])
+    allow_econ_curt = bool(cfg["market"].get("allow_economic_curtailment", True))
 
-    market = cfg["market"]
-    ivpee = float(market.get("ivpee_rate", 0.07))
-    c_fee = float(market.get("market_fee_eur_mwh", 0.03))
-    c_toll = float(market.get("gen_access_toll_eur_mwh", 0.50))
-    allow_econ_curt = bool(market.get("allow_economic_curtailment", True))
+    poi = resolve_poi_limits(dataset, cfg, override_poi_gen_mw=poi_gen_permit_mw)
+    l_gen = poi["l_gen"]
+    curt_flag = poi["curt_flag"]
 
-    pv_avail = np.clip(df["PV_Avail_MW"].to_numpy(dtype=float), 0.0, None)
-    da_price = df["DA_Price_EUR_MWh"].to_numpy(dtype=float)
-    curt_flag = (
-        df["Curtail_Grid_Flag"].to_numpy(dtype=int)
-        if dataset.has_curtail_flag_col
-        else np.zeros(len(df), dtype=int)
-    )
+    # §6.2 sequential curtailment stages (all in AC-equivalent MW)
+    v0 = eta_p * pv_dc
+    v1 = np.minimum(v0, inv_ac_limit_mw)
+    v2 = np.minimum(v1, np.minimum(poi_gen_permit_mw, l_gen))
+    v3 = (1.0 - curt_flag) * v2  # H_t: max physically exportable AC power
 
-    after_tax_da, net_exp_price = compute_effective_export_price(da_price, ivpee, c_fee, c_toll)
-
-    if topo_mode == "AC":
-        export_cap = np.where(curt_flag > 0, 0.0, poi_gen)
-        max_phys_exp_ac = np.minimum(pv_avail, export_cap)
-        tech_curt_mw = np.maximum(0.0, pv_avail - max_phys_exp_ac)
-        if allow_econ_curt:
-            pv_exp_ac = np.where(net_exp_price >= 0.0, max_phys_exp_ac, 0.0)
-            econ_curt_mw = max_phys_exp_ac - pv_exp_ac
-        else:
-            pv_exp_ac = max_phys_exp_ac
-            econ_curt_mw = np.zeros_like(pv_exp_ac)
-        total_curt_mw = tech_curt_mw + econ_curt_mw
-    elif topo_mode == "DC":
-        export_cap = np.where(curt_flag > 0, 0.0, min(inv_ac, poi_gen))
-        max_phys_exp_ac = np.minimum(pv_avail * eta_inv, export_cap)
-        # Technical clipping expressed on DC side (same basis as PV_Avail_MW)
-        tech_curt_mw = np.maximum(0.0, pv_avail - max_phys_exp_ac / eta_inv)
-        if allow_econ_curt:
-            pv_exp_ac = np.where(net_exp_price >= 0.0, max_phys_exp_ac, 0.0)
-            econ_curt_mw = (max_phys_exp_ac - pv_exp_ac) / eta_inv
-        else:
-            pv_exp_ac = max_phys_exp_ac
-            econ_curt_mw = np.zeros_like(pv_exp_ac)
-        total_curt_mw = tech_curt_mw + econ_curt_mw
+    pi_t = pricing["net_export_post_tax"]
+    if allow_econ_curt:
+        s0 = np.where(pi_t >= 0.0, v3, 0.0)
     else:
-        raise ValueError(f"Unsupported topology mode: {topo_mode}")
+        s0 = v3.copy()
+    v4 = s0
 
-    exp_mwh = pv_exp_ac * dt
-    gross_rev = exp_mwh * da_price
-    ivpee_tax = np.where(da_price > 0.0, exp_mwh * da_price * ivpee, 0.0)
-    market_fees = exp_mwh * c_fee
-    gen_tolls = exp_mwh * c_toll
-    net_rev = exp_mwh * net_exp_price
+    # Potential curtailment by stage (AC-equivalent MW)
+    k1_inv_clip = v0 - v1
+    k2_poi_limit = v1 - v2
+    k3_grid_flag = v2 - v3
+    k4_econ_curt = v3 - v4
 
-    timeseries = pd.DataFrame(
+    exp_mwh = s0 * dt
+    gross_rev = exp_mwh * da
+    pre_tax_rev = exp_mwh * pricing["net_export_pre_tax"]
+    ivpee_tax = exp_mwh * pricing["tax_per_mwh"]
+    sell_fees = exp_mwh * pricing["sell_fee"]
+    gen_tolls = exp_mwh * pricing["gen_toll"]
+    post_tax_rev = exp_mwh * pi_t
+
+    ts_df = pd.DataFrame(
         {
-            "Timestamp": df["Timestamp"].values,
-            "PV_Baseline_Export_MW": pv_exp_ac,
-            "PV_Baseline_Tech_Curt_MW": tech_curt_mw,
-            "PV_Baseline_Econ_Curt_MW": econ_curt_mw,
-            "PV_Baseline_Total_Curt_MW": total_curt_mw,
-            "PV_Baseline_Net_Rev_EUR": net_rev,
+            "Timestamp_UTC": dataset.ts_utc,
+            "Timestamp_Local": dataset.ts_local,
+            "PV_DC_Avail_MW": pv_dc,
+            "V0_AC_Potential_MW": v0,
+            "H_Max_Export_MW": v3,
+            "Export_AC_MW": s0,
+            "K1_Inv_Clip_MW": k1_inv_clip,
+            "K2_POI_Limit_MW": k2_poi_limit,
+            "K3_Grid_Flag_MW": k3_grid_flag,
+            "K4_Econ_Curt_MW": k4_econ_curt,
+            "Pre_Tax_Rev_EUR": pre_tax_rev,
+            "IVPEE_Tax_EUR": ivpee_tax,
+            "Post_Tax_Rev_EUR": post_tax_rev,
         }
     )
 
+    total_exp_mwh = float(np.sum(exp_mwh))
     summary = {
-        "pv_avail_mwh": float(np.sum(pv_avail) * dt),
-        "pv_export_mwh": float(np.sum(exp_mwh)),
-        "tech_curtailment_mwh": float(np.sum(tech_curt_mw) * dt),
-        "econ_curtailment_mwh": float(np.sum(econ_curt_mw) * dt),
-        "total_curtailment_mwh": float(np.sum(total_curt_mw) * dt),
+        "topology_mode": topo_mode,
+        "pv_dc_avail_mwh": float(np.sum(pv_dc) * dt),
+        "pv_ac_potential_mwh": float(np.sum(v0) * dt),
+        "pv_export_mwh": total_exp_mwh,
+        "k1_inv_clip_mwh": float(np.sum(k1_inv_clip) * dt),
+        "k2_poi_limit_mwh": float(np.sum(k2_poi_limit) * dt),
+        "k3_grid_flag_mwh": float(np.sum(k3_grid_flag) * dt),
+        "k4_econ_curt_mwh": float(np.sum(k4_econ_curt) * dt),
+        "total_curt_ac_equiv_mwh": float(np.sum(v0 - s0) * dt),
         "gross_export_rev_eur": float(np.sum(gross_rev)),
-        "ivpee_tax_eur": float(np.sum(ivpee_tax)),
-        "market_fees_eur": float(np.sum(market_fees)),
+        "sell_market_fee_eur": float(np.sum(sell_fees)),
         "gen_access_toll_eur": float(np.sum(gen_tolls)),
-        "net_market_rev_eur": float(np.sum(net_rev)),
+        "pre_tax_net_rev_eur": float(np.sum(pre_tax_rev)),
+        "ivpee_tax_eur": float(np.sum(ivpee_tax)),
+        "post_tax_net_rev_eur": float(np.sum(post_tax_rev)),
         "captured_price_gross_eur_mwh": (
-            float(np.sum(gross_rev) / np.sum(exp_mwh)) if np.sum(exp_mwh) > 1e-9 else 0.0
+            float(np.sum(gross_rev) / total_exp_mwh) if total_exp_mwh > 1e-9 else 0.0
         ),
         "captured_price_net_eur_mwh": (
-            float(np.sum(net_rev) / np.sum(exp_mwh)) if np.sum(exp_mwh) > 1e-9 else 0.0
+            float(np.sum(post_tax_rev) / total_exp_mwh) if total_exp_mwh > 1e-9 else 0.0
         ),
     }
 
-    return {"summary": summary, "timeseries": timeseries}
+    return {"summary": summary, "timeseries": ts_df}
+
+
+def compute_baselines(dataset: TimeSeriesDataset, cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Compute both R0 (original pre-retrofit plant) and R1 (target topology without BESS)."""
+    topo = cfg["topology"]
+    topo_mode = str(topo["mode"]).upper()
+    poi_gen_target = float(topo["poi_gen_limit_mw"])
+
+    # R0: original plant (always AC PV plant before hybridization retrofit)
+    orig = cfg.get("original_plant") or {}
+    orig_poi = float(orig.get("poi_gen_limit_mw", poi_gen_target))
+    orig_inv_ac = float(orig.get("pv_inverter_ac_limit_mw", topo.get("pv_inverter_ac_limit_mw", orig_poi)))
+    orig_inv_eff = float(orig.get("pv_inverter_eff", topo.get("pv_inverter_eff", 0.985)))
+
+    r0 = _eval_no_bess_plant(
+        dataset=dataset,
+        cfg=cfg,
+        topo_mode="AC_ORIGINAL",
+        eta_p=orig_inv_eff,
+        inv_ac_limit_mw=orig_inv_ac,
+        poi_gen_permit_mw=orig_poi,
+    )
+
+    # R1: target topology without BESS
+    if topo_mode == "AC":
+        r1_inv_ac = float(topo.get("pv_inverter_ac_limit_mw", poi_gen_target))
+        r1_eta_p = float(topo.get("pv_inverter_eff", 0.985))
+    elif topo_mode == "DC":
+        r1_inv_ac = float(topo.get("shared_inverter_export_mw") or poi_gen_target)
+        r1_eta_p = float(topo.get("shared_inverter_eff", 0.985))
+    else:
+        raise ValueError(f"Unsupported topology mode: {topo_mode}")
+
+    r1 = _eval_no_bess_plant(
+        dataset=dataset,
+        cfg=cfg,
+        topo_mode=topo_mode,
+        eta_p=r1_eta_p,
+        inv_ac_limit_mw=r1_inv_ac,
+        poi_gen_permit_mw=poi_gen_target,
+    )
+
+    return {"r0": r0, "r1": r1}

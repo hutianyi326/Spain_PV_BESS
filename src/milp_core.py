@@ -1,539 +1,882 @@
-"""Core MILP optimization engine for Spain Utility-Scale PV + BESS (v1.0: OMIE Spot + Curtailment/Clipping Recovery).
+"""Core MILP optimization engine for Spain Utility-Scale PV + BESS (v1.1).
 
-Supports:
-- AC-coupled and DC-coupled topologies
-- PV-only charging and Grid-allowed (flexible access) charging
-- 15-minute and hourly timesteps, real negative OMIE prices, 7% IVPEE, market fees, gen toll
-- Mandatory FCR power reserve (delta_FCR), daily cycle limits, SOC closure
-- Monthly rolling horizon with 24h lookahead overlap (fast for 35,040-slot 15min runs) or full-horizon solve
+Implements:
+- Unified DC unclipped PV source D_t for both AC and DC coupled topologies
+- Port-aware BESS energy_basis & power_basis, single efficiency accounting per stage
+- Europe/Madrid local trading-day 2-day rolling horizon (window_days=2, step_days=1) + full mode
+- Terminal SOC closure (default e_0 = e_T = SOC_min * E_rated) + lookback/fallback on infeasibility
+- Strict solver verification (status, sol_status, native HiGHS status, real MIP gap)
 """
 
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
 import pulp
 
-from src.baseline import compute_effective_export_price
 from src.data_loader import TimeSeriesDataset
+from src.pricing import (
+    ResolvedBessPhysics,
+    compute_market_prices,
+    resolve_bess_physics,
+    resolve_poi_limits,
+)
 
 
 class SolverError(RuntimeError):
-    """Raised when the MILP solver fails to reach an optimal or feasible solution."""
+    """Raised when the MILP solver fails to find a feasible or verified solution."""
+
+
+@dataclass
+class WindowLog:
+    """Per-window solver audit record."""
+
+    window_idx: int
+    backend: str
+    fallback_reason: str
+    start_idx: int
+    end_idx: int
+    commit_start_idx: int
+    commit_end_idx: int
+    n_window_slots: int
+    n_commit_slots: int
+    start_local: str
+    end_local: str
+    status: str
+    sol_status: str
+    native_status: str
+    actual_mip_gap: Optional[float]
+    verified_optimal: bool
+    solve_time_sec: float
+    note: str = ""
 
 
 @dataclass
 class DispatchResult:
-    """Solved dispatch time-series and solver metadata."""
+    """Solved dispatch time-series, solver metadata, and per-window logs."""
 
     timeseries: pd.DataFrame
     solver_name: str
+    requested_solver: str
+    solver_fallback_reason: str
     solve_mode: str
+    actual_solve_mode: str
     status: str
+    all_windows_verified_optimal: bool
+    max_mip_gap: Optional[float]
     solve_time_sec: float
-    objective_eur: float
+    recomputed_net_rev_eur: float
+    recomputed_pre_tax_rev_eur: float
     blocks_solved: int
+    lookback_events: int
+    used_full_fallback: bool
+    window_logs: List[WindowLog] = field(default_factory=list)
 
 
-def _build_solver(solver_cfg: Dict[str, Any]) -> tuple[pulp.LpSolver, str]:
-    name = str(solver_cfg.get("name", "highs")).lower()
+def _build_solver(solver_cfg: Dict[str, Any]) -> tuple[pulp.LpSolver, str, str]:
+    """Return (solver_instance, actual_backend_name, fallback_reason)."""
+    requested = str(solver_cfg.get("name", "highs")).lower()
     time_limit = int(solver_cfg.get("time_limit_sec", 180))
     mip_gap = float(solver_cfg.get("mip_gap", 0.001))
     verbose = bool(solver_cfg.get("verbose", False))
 
-    if name == "highs":
+    if requested == "highs":
         try:
             kwargs: Dict[str, Any] = {"msg": verbose, "timeLimit": time_limit}
             if mip_gap > 0:
                 kwargs["gapRel"] = mip_gap
             solver = pulp.HiGHS(**kwargs)
             if solver.available():
-                return solver, "highs"
-        except Exception:
-            pass
+                return solver, "highs", ""
+            fallback_reason = "HiGHS unavailable; fell back to CBC"
+        except Exception as exc:
+            fallback_reason = f"HiGHS init error ({exc}); fell back to CBC"
+    else:
+        fallback_reason = ""
 
     kwargs = {"msg": verbose, "timeLimit": time_limit}
     if mip_gap > 0:
         kwargs["gapRel"] = mip_gap
-    return pulp.PULP_CBC_CMD(**kwargs), "cbc"
+    return pulp.PULP_CBC_CMD(**kwargs), "cbc", fallback_reason
 
 
-def _solve_block(
-    timestamps: pd.Series,
-    pv_avail: np.ndarray,
-    da_price: np.ndarray,
-    poi_dem: np.ndarray,
+def _extract_solver_diagnostics(
+    prob: pulp.LpProblem,
+    backend: str,
+    has_binaries: bool,
+    mip_gap_limit: float,
+) -> tuple[str, str, str, Optional[float], bool]:
+    """Inspect PuLP status, sol_status, native termination status, and actual MIP gap."""
+    status_str = pulp.LpStatus.get(prob.status, str(prob.status))
+    sol_status_str = pulp.LpSolution.get(prob.sol_status, str(prob.sol_status))
+    native_status = status_str
+    actual_gap: Optional[float] = 0.0 if not has_binaries else None
+    verified_optimal = False
+
+    if backend == "highs" and getattr(prob, "solverModel", None) is not None:
+        h = prob.solverModel
+        try:
+            native_status = str(h.getModelStatus())
+        except Exception:
+            native_status = status_str
+        try:
+            info = h.getInfo()
+            raw_gap = getattr(info, "mip_gap", None)
+            if not has_binaries:
+                actual_gap = 0.0
+            elif raw_gap is not None and np.isfinite(float(raw_gap)):
+                actual_gap = abs(float(raw_gap))
+        except Exception:
+            pass
+
+        is_native_opt = "kOptimal" in native_status
+        is_pulp_opt = (prob.status == pulp.LpStatusOptimal) and (
+            prob.sol_status == pulp.LpSolutionOptimal
+        )
+        gap_ok = (actual_gap is not None) and (actual_gap <= mip_gap_limit + 1e-9)
+        verified_optimal = bool(is_native_opt and is_pulp_opt and gap_ok)
+    else:
+        # CBC or mock solver: require both LpStatusOptimal and LpSolutionOptimal
+        is_pulp_opt = (prob.status == pulp.LpStatusOptimal) and (
+            prob.sol_status == pulp.LpSolutionOptimal
+        )
+        if is_pulp_opt:
+            # CBC does not expose mip_gap on solverModel; when LpSolutionOptimal is returned
+            # with gapRel configured, we record configured mip_gap_limit as upper bound if binaries exist
+            actual_gap = 0.0 if not has_binaries else float(mip_gap_limit)
+            verified_optimal = True
+        native_status = f"{backend}:{status_str}/{sol_status_str}"
+
+    return status_str, sol_status_str, native_status, actual_gap, verified_optimal
+
+
+def _solve_pulp_problem(prob: pulp.LpProblem, solver: pulp.LpSolver) -> None:
+    """Thin wrapper around prob.solve(solver) for clean testability."""
+    prob.solve(solver)
+
+
+def _solve_window(
+    ts_local: pd.DatetimeIndex,
+    pv_dc: np.ndarray,
+    pricing: Dict[str, np.ndarray],
+    g_bar: np.ndarray,
+    m_bar: np.ndarray,
+    h_max_export: np.ndarray,
     curt_flag: np.ndarray,
     dt: float,
     cfg: Dict[str, Any],
+    phys: ResolvedBessPhysics,
     soc_init_mwh: float,
-    soc_end_min_mwh: Optional[float],
+    is_final_window: bool,
     solver: pulp.LpSolver,
+    backend: str,
 ) -> Dict[str, Any]:
-    """Build and solve one contiguous horizon block of the PV+BESS MILP."""
-    T = len(pv_avail)
+    """Build and solve one contiguous MILP window."""
+    t_start = time.perf_counter()
+    T = len(pv_dc)
 
     topo = cfg["topology"]
-    topo_mode = str(topo["mode"]).upper()
-    poi_gen = float(topo["poi_gen_limit_mw"])
-    inv_ac = poi_gen if topo.get("inverter_ac_limit_mw") is None else float(topo["inverter_ac_limit_mw"])
-    eta_inv = float(topo.get("inverter_eff", 0.985))
-    eta_inv_rect = float(topo.get("inverter_rect_eff", 0.985))
-    eta_pv_dcdc = float(topo.get("pv_dcdc_eff", 0.99))
+    topo_mode = phys.topology_mode
+    allow_econ_curt = bool(cfg["market"].get("allow_economic_curtailment", True))
+    c_deg = float(cfg["bess"].get("deg_cost_eur_mwh", 0.0))
+    max_daily_cycles = cfg["bess"].get("max_daily_cycles")
 
-    bess = cfg["bess"]
-    p_bess = float(bess["power_mw"])
-    e_max = float(bess["energy_mwh"])
-    soc_min_mwh = float(bess["soc_min"]) * e_max
-    soc_max_mwh = float(bess["soc_max"]) * e_max
-    eta_ch = float(bess["eta_ch"])
-    eta_dis = float(bess["eta_dis"])
-    delta_fcr = float(bess.get("delta_fcr", 0.015))
-    c_deg = float(bess.get("deg_cost_eur_mwh", 0.0))
-    max_daily_cycles = bess.get("max_daily_cycles")
-    cycle_basis = str(bess.get("cycle_basis", "rated")).lower()
+    solver_cfg = cfg.get("solver", {})
+    enforce_mutex = bool(solver_cfg.get("enforce_mutex", True))
+    mip_gap_limit = float(solver_cfg.get("mip_gap", 0.001))
+    wt_policy = str(solver_cfg.get("window_terminal_policy", "free")).lower()
+    salvage_val = float(solver_cfg.get("terminal_salvage_eur_mwh", 0.0))
+    wt_target_soc = solver_cfg.get("terminal_target_soc")
 
-    market = cfg["market"]
-    ivpee = float(market.get("ivpee_rate", 0.07))
-    c_fee = float(market.get("market_fee_eur_mwh", 0.03))
-    c_toll = float(market.get("gen_access_toll_eur_mwh", 0.50))
-    c_grid_chg = float(market.get("grid_charge_tariff_eur_mwh", 0.0))
-    allow_econ_curt = bool(market.get("allow_economic_curtailment", True))
+    pi_t = pricing["net_export_post_tax"]
+    p_imp_t = pricing["net_import_cost"]
 
-    enforce_mutex = bool(cfg.get("solver", {}).get("enforce_mutex", True))
+    prob = pulp.LpProblem("Spain_Utility_PV_BESS_v1_1", pulp.LpMaximize)
 
-    _, p_exp_net = compute_effective_export_price(da_price, ivpee, c_fee, c_toll)
-    p_imp_net = da_price + c_fee + c_grid_chg
-
-    bess_active = (p_bess > 1e-9) and (e_max > 1e-9)
-    p_bess_eff = (1.0 - delta_fcr) * p_bess if bess_active else 0.0
-
-    prob = pulp.LpProblem("Spain_Utility_PV_BESS", pulp.LpMaximize)
-
-    # Pre-create arrays of variables
+    # Cell-level SOC variable e_t in [SOC_min * E, SOC_max * E]
     e_var = [
-        pulp.LpVariable(f"e_{t}", lowBound=soc_min_mwh, upBound=soc_max_mwh)
+        pulp.LpVariable(f"e_{t}", lowBound=phys.soc_min_mwh, upBound=phys.soc_max_mwh)
         for t in range(T)
     ]
 
+    has_binaries = False
+    obj_terms = []
+
     if topo_mode == "AC":
-        pv_grid = [pulp.LpVariable(f"pvg_{t}", lowBound=0.0, upBound=float(pv_avail[t])) for t in range(T)]
-        pv_ch = [
-            pulp.LpVariable(f"pvc_{t}", lowBound=0.0, upBound=float(min(pv_avail[t], p_bess_eff)))
+        eta_pv_inv = float(topo.get("pv_inverter_eff", 0.985))
+        p_pv_inv = float(topo.get("pv_inverter_ac_limit_mw", topo["poi_gen_limit_mw"]))
+        pv_ac_avail = np.minimum(eta_pv_inv * pv_dc, p_pv_inv)  # A_t
+
+        x_var = [
+            pulp.LpVariable(f"x_{t}", lowBound=0.0, upBound=float(min(pv_ac_avail[t], g_bar[t])))
             for t in range(T)
         ]
-        curt = [pulp.LpVariable(f"curt_{t}", lowBound=0.0, upBound=float(pv_avail[t])) for t in range(T)]
-        grid_ch = [
-            pulp.LpVariable(f"gch_{t}", lowBound=0.0, upBound=float(min(poi_dem[t], p_bess_eff)))
-            for t in range(T)
-        ]
-        dis_ac = [
+        y_var = [
             pulp.LpVariable(
-                f"dis_{t}",
+                f"y_{t}",
                 lowBound=0.0,
-                upBound=0.0 if curt_flag[t] > 0 else float(min(p_bess_eff, poi_gen)),
+                upBound=float(min(pv_ac_avail[t], phys.p_ch_limit_mw)) if phys.active else 0.0,
+            )
+            for t in range(T)
+        ]
+        c_var = [
+            pulp.LpVariable(f"c_{t}", lowBound=0.0, upBound=float(pv_ac_avail[t]))
+            for t in range(T)
+        ]
+        m_var = [
+            pulp.LpVariable(
+                f"m_{t}",
+                lowBound=0.0,
+                upBound=float(min(m_bar[t], phys.p_ch_limit_mw)) if phys.active else 0.0,
+            )
+            for t in range(T)
+        ]
+        d_var = [
+            pulp.LpVariable(
+                f"d_{t}",
+                lowBound=0.0,
+                upBound=float(min(phys.p_dis_limit_mw, g_bar[t])) if phys.active else 0.0,
             )
             for t in range(T)
         ]
 
-        u_ch = (
-            [pulp.LpVariable(f"uch_{t}", cat="Binary") for t in range(T)]
-            if (enforce_mutex and bess_active)
+        u_var = (
+            [pulp.LpVariable(f"u_{t}", cat="Binary") for t in range(T)]
+            if (enforce_mutex and phys.active)
             else None
         )
-        u_exp = [
-            pulp.LpVariable(f"uexp_{t}", cat="Binary")
-            if (enforce_mutex and bess_active and poi_dem[t] > 1e-9 and curt_flag[t] == 0)
+        v_var = [
+            pulp.LpVariable(f"v_{t}", cat="Binary")
+            if (enforce_mutex and phys.active and m_bar[t] > 1e-9 and g_bar[t] > 1e-9)
             else None
             for t in range(T)
         ]
+        if u_var is not None or any(v is not None for v in v_var):
+            has_binaries = True
 
-        obj_terms = []
         for t in range(T):
-            p_exp_t = pv_grid[t] + dis_ac[t]
-            p_ch_t = pv_ch[t] + grid_ch[t]
-            exp_cap_t = 0.0 if curt_flag[t] > 0 else poi_gen
+            s_t = x_var[t] + d_var[t]
+            ch_ac_t = y_var[t] + m_var[t]
+            C_t = phys.eta_ch_ac * ch_ac_t
+            B_t = (1.0 / phys.eta_dis_ac) * d_var[t]
 
-            # 1. PV balance
-            prob += pv_grid[t] + pv_ch[t] + curt[t] == float(pv_avail[t]), f"pv_bal_{t}"
-            if not allow_econ_curt and curt_flag[t] == 0:
-                max_usable = min(float(pv_avail[t]), poi_gen + p_bess_eff)
-                prob += pv_grid[t] + pv_ch[t] >= min(float(pv_avail[t]), poi_gen), f"no_econ_curt_{t}"
+            # PV AC balance: x + y + c == A_t
+            prob += x_var[t] + y_var[t] + c_var[t] == float(pv_ac_avail[t]), f"pv_bal_{t}"
+            if not allow_econ_curt:
+                prob += x_var[t] + y_var[t] >= float(h_max_export[t]), f"no_econ_curt_{t}"
 
-            # 2. BESS charge/discharge power & mutex
-            if bess_active:
-                if u_ch is not None:
-                    prob += p_ch_t <= p_bess_eff * u_ch[t], f"ch_cap_{t}"
-                    prob += dis_ac[t] <= p_bess_eff * (1 - u_ch[t]), f"dis_cap_{t}"
+            # BESS power & mutex
+            if phys.active:
+                if u_var is not None:
+                    prob += ch_ac_t <= phys.p_ch_limit_mw * u_var[t], f"ch_cap_{t}"
+                    prob += d_var[t] <= phys.p_dis_limit_mw * (1 - u_var[t]), f"dis_cap_{t}"
                 else:
-                    prob += p_ch_t <= p_bess_eff, f"ch_cap_{t}"
-                    prob += dis_ac[t] <= p_bess_eff, f"dis_cap_{t}"
+                    prob += ch_ac_t <= phys.p_ch_limit_mw, f"ch_cap_{t}"
+                    prob += d_var[t] <= phys.p_dis_limit_mw, f"dis_cap_{t}"
 
-            # 3. POI export/import & mutex
-            if u_exp[t] is not None:
-                prob += p_exp_t <= exp_cap_t * u_exp[t], f"poi_exp_{t}"
-                prob += grid_ch[t] <= float(poi_dem[t]) * (1 - u_exp[t]), f"poi_imp_{t}"
+            # POI export/import & mutex
+            if v_var[t] is not None:
+                prob += s_t <= float(g_bar[t]) * v_var[t], f"poi_exp_{t}"
+                prob += m_var[t] <= float(m_bar[t]) * (1 - v_var[t]), f"poi_imp_{t}"
             else:
-                prob += p_exp_t <= exp_cap_t, f"poi_exp_{t}"
-                if poi_dem[t] <= 1e-9:
-                    prob += grid_ch[t] == 0.0, f"poi_imp_zero_{t}"
+                prob += s_t <= float(g_bar[t]), f"poi_exp_{t}"
+                if m_bar[t] <= 1e-9:
+                    prob += m_var[t] == 0.0, f"poi_imp_zero_{t}"
 
-            # 4. SOC dynamics
+            # SOC dynamics
             e_prev = soc_init_mwh if t == 0 else e_var[t - 1]
-            if bess_active:
-                prob += (
-                    e_var[t] == e_prev + (eta_ch * p_ch_t - (1.0 / eta_dis) * dis_ac[t]) * dt,
-                    f"soc_{t}",
-                )
+            if phys.active:
+                prob += e_var[t] == e_prev + (C_t - B_t) * dt, f"soc_{t}"
             else:
                 prob += e_var[t] == e_prev, f"soc_{t}"
 
-            # Objective term
             obj_terms.append(
-                float(p_exp_net[t]) * dt * p_exp_t
-                - float(p_imp_net[t]) * dt * grid_ch[t]
-                - c_deg * dt * dis_ac[t]
+                float(pi_t[t]) * dt * s_t
+                - float(p_imp_t[t]) * dt * m_var[t]
+                - c_deg * dt * d_var[t]
             )
+
+        B_exprs = [(1.0 / phys.eta_dis_ac) * d_var[t] for t in range(T)]
 
     elif topo_mode == "DC":
-        # DC-coupled: PV_Avail_MW is DC power before shared inverter
-        p_dis_ac_max = min(p_bess_eff * eta_inv, inv_ac, poi_gen) if bess_active else 0.0
-        pv_inv = [
+        eta_i = phys.eta_inv
+        eta_r = phys.eta_rect
+        eta_dc_ch = phys.eta_dcdc_ch
+        eta_dc_dis = phys.eta_dcdc_dis
+        eta_b_ch = phys.eta_batt_ch
+        eta_b_dis = phys.eta_batt_dis
+
+        # Determine effective DC bus charge limit & AC discharge limit by power_basis (§3.1)
+        if phys.power_basis == "bus_dc":
+            p_bus_ch_max = phys.p_ch_limit_mw
+            p_dis_ac_max = phys.p_dis_limit_mw * eta_i
+        elif phys.power_basis == "battery_dc":
+            p_bus_ch_max = phys.p_ch_limit_mw / eta_dc_ch
+            p_dis_ac_max = phys.p_dis_limit_mw * eta_dc_dis * eta_i
+        elif phys.power_basis == "pcs_ac":
+            p_bus_ch_max = phys.p_ch_limit_mw * eta_r
+            p_dis_ac_max = phys.p_dis_limit_mw
+        else:
+            raise ValueError(f"Unsupported DC power_basis: {phys.power_basis}")
+
+        z_var = [
+            pulp.LpVariable(f"z_{t}", lowBound=0.0, upBound=float(min(pv_dc[t], g_bar[t] / eta_i)))
+            for t in range(T)
+        ]
+        y_var = [
             pulp.LpVariable(
-                f"pvi_{t}",
+                f"y_{t}",
                 lowBound=0.0,
-                upBound=0.0 if curt_flag[t] > 0 else float(min(pv_avail[t], min(inv_ac, poi_gen) / eta_inv)),
+                upBound=float(min(pv_dc[t], p_bus_ch_max)) if phys.active else 0.0,
             )
             for t in range(T)
         ]
-        pv_ch_dc = [
+        c_var = [
+            pulp.LpVariable(f"c_{t}", lowBound=0.0, upBound=float(pv_dc[t]))
+            for t in range(T)
+        ]
+        m_var = [
             pulp.LpVariable(
-                f"pvc_{t}",
+                f"m_{t}",
                 lowBound=0.0,
-                upBound=float(min(pv_avail[t], p_bess_eff / eta_pv_dcdc)) if bess_active else 0.0,
+                upBound=float(min(m_bar[t], p_bus_ch_max / eta_r)) if phys.active else 0.0,
             )
             for t in range(T)
         ]
-        curt = [pulp.LpVariable(f"curt_{t}", lowBound=0.0, upBound=float(pv_avail[t])) for t in range(T)]
-        imp_cap = np.minimum(poi_dem, inv_ac)
-        grid_ch = [
+        d_var = [
             pulp.LpVariable(
-                f"gch_{t}",
+                f"d_{t}",
                 lowBound=0.0,
-                upBound=float(min(imp_cap[t], p_bess_eff / eta_inv_rect)) if bess_active else 0.0,
-            )
-            for t in range(T)
-        ]
-        dis_ac = [
-            pulp.LpVariable(
-                f"dis_{t}",
-                lowBound=0.0,
-                upBound=0.0 if curt_flag[t] > 0 else float(p_dis_ac_max),
+                upBound=float(min(p_dis_ac_max, g_bar[t])) if phys.active else 0.0,
             )
             for t in range(T)
         ]
 
-        u_ch = (
-            [pulp.LpVariable(f"uch_{t}", cat="Binary") for t in range(T)]
-            if (enforce_mutex and bess_active)
+        u_var = (
+            [pulp.LpVariable(f"u_{t}", cat="Binary") for t in range(T)]
+            if (enforce_mutex and phys.active)
             else None
         )
-        u_exp = [
-            pulp.LpVariable(f"uexp_{t}", cat="Binary")
-            if (enforce_mutex and bess_active and imp_cap[t] > 1e-9 and curt_flag[t] == 0)
+        v_var = [
+            pulp.LpVariable(f"v_{t}", cat="Binary")
+            if (enforce_mutex and phys.active and m_bar[t] > 1e-9 and g_bar[t] > 1e-9)
             else None
             for t in range(T)
         ]
+        if u_var is not None or any(v is not None for v in v_var):
+            has_binaries = True
 
-        obj_terms = []
+        inv_dis_factor = 1.0 / (eta_i * eta_dc_dis * eta_b_dis)  # 1 / eta_out
+        ch_cell_factor = eta_b_ch * eta_dc_ch
+
         for t in range(T):
-            p_exp_t = eta_inv * pv_inv[t] + dis_ac[t]
-            p_ch_dc_t = eta_pv_dcdc * pv_ch_dc[t] + eta_inv_rect * grid_ch[t]
-            exp_cap_t = 0.0 if curt_flag[t] > 0 else min(inv_ac, poi_gen)
+            x_t = eta_i * z_var[t]
+            s_t = x_t + d_var[t]
+            a_t = y_var[t] + eta_r * m_var[t]  # DC bus power into battery branch
+            C_t = ch_cell_factor * a_t
+            B_t = inv_dis_factor * d_var[t]
 
-            # 1. PV DC balance
-            prob += pv_inv[t] + pv_ch_dc[t] + curt[t] == float(pv_avail[t]), f"pv_bal_{t}"
-            if not allow_econ_curt and curt_flag[t] == 0:
-                min_dc_used = min(float(pv_avail[t]), exp_cap_t / eta_inv)
-                prob += pv_inv[t] + pv_ch_dc[t] >= min_dc_used, f"no_econ_curt_{t}"
+            # PV DC balance: z + y + c == D_t
+            prob += z_var[t] + y_var[t] + c_var[t] == float(pv_dc[t]), f"pv_bal_{t}"
+            if not allow_econ_curt:
+                prob += x_t + eta_i * y_var[t] >= float(h_max_export[t]), f"no_econ_curt_{t}"
 
-            # 2. BESS DC charge / AC discharge power & mutex
-            if bess_active:
-                if u_ch is not None:
-                    prob += p_ch_dc_t <= p_bess_eff * u_ch[t], f"ch_cap_{t}"
-                    prob += dis_ac[t] <= p_dis_ac_max * (1 - u_ch[t]), f"dis_cap_{t}"
+            # BESS power & mutex
+            if phys.active:
+                if u_var is not None:
+                    prob += a_t <= p_bus_ch_max * u_var[t], f"ch_cap_{t}"
+                    prob += d_var[t] <= p_dis_ac_max * (1 - u_var[t]), f"dis_cap_{t}"
                 else:
-                    prob += p_ch_dc_t <= p_bess_eff, f"ch_cap_{t}"
-                    prob += dis_ac[t] <= p_dis_ac_max, f"dis_cap_{t}"
+                    prob += a_t <= p_bus_ch_max, f"ch_cap_{t}"
+                    prob += d_var[t] <= p_dis_ac_max, f"dis_cap_{t}"
 
-            # 3. Shared inverter & POI export/import mutex
-            if u_exp[t] is not None:
-                prob += p_exp_t <= exp_cap_t * u_exp[t], f"poi_exp_{t}"
-                prob += grid_ch[t] <= float(imp_cap[t]) * (1 - u_exp[t]), f"poi_imp_{t}"
+            # Shared inverter + POI export/import & mutex
+            if v_var[t] is not None:
+                prob += s_t <= float(g_bar[t]) * v_var[t], f"poi_exp_{t}"
+                prob += m_var[t] <= float(m_bar[t]) * (1 - v_var[t]), f"poi_imp_{t}"
             else:
-                prob += p_exp_t <= exp_cap_t, f"poi_exp_{t}"
-                if imp_cap[t] <= 1e-9:
-                    prob += grid_ch[t] == 0.0, f"poi_imp_zero_{t}"
+                prob += s_t <= float(g_bar[t]), f"poi_exp_{t}"
+                if m_bar[t] <= 1e-9:
+                    prob += m_var[t] == 0.0, f"poi_imp_zero_{t}"
 
-            # 4. SOC dynamics
+            # SOC dynamics
             e_prev = soc_init_mwh if t == 0 else e_var[t - 1]
-            if bess_active:
-                prob += (
-                    e_var[t]
-                    == e_prev + (eta_ch * p_ch_dc_t - (1.0 / (eta_inv * eta_dis)) * dis_ac[t]) * dt,
-                    f"soc_{t}",
-                )
+            if phys.active:
+                prob += e_var[t] == e_prev + (C_t - B_t) * dt, f"soc_{t}"
             else:
                 prob += e_var[t] == e_prev, f"soc_{t}"
 
             obj_terms.append(
-                float(p_exp_net[t]) * dt * p_exp_t
-                - float(p_imp_net[t]) * dt * grid_ch[t]
-                - c_deg * dt * dis_ac[t]
+                float(pi_t[t]) * dt * s_t
+                - float(p_imp_t[t]) * dt * m_var[t]
+                - c_deg * dt * d_var[t]
             )
+
+        B_exprs = [inv_dis_factor * d_var[t] for t in range(T)]
     else:
         raise ValueError(f"Unsupported topology mode: {topo_mode}")
 
-    # Terminal SOC constraint (if requested for this block)
-    if soc_end_min_mwh is not None and bess_active:
-        prob += e_var[T - 1] >= float(soc_end_min_mwh), "soc_terminal"
-
-    # Optional daily equivalent cycle limit (grouped by calendar date)
-    if max_daily_cycles is not None and bess_active:
-        n_cyc = float(max_daily_cycles)
-        if cycle_basis == "usable":
-            base_mwh = (float(bess["soc_max"]) - float(bess["soc_min"])) * e_max
+    # Terminal SOC constraints
+    if phys.active:
+        if is_final_window:
+            if phys.soc_end_mode == "equal":
+                prob += e_var[T - 1] == phys.soc_end_target_mwh, "soc_terminal_eq"
+            elif phys.soc_end_mode == "min":
+                prob += e_var[T - 1] >= phys.soc_end_target_mwh, "soc_terminal_min"
+            # "free": no extra constraint beyond [soc_min_mwh, soc_max_mwh]
         else:
-            base_mwh = e_max
-        daily_dis_limit_mwh = n_cyc * base_mwh
-        dates = timestamps.dt.date.to_numpy()
-        unique_dates = pd.unique(dates)
-        for d_idx, d_val in enumerate(unique_dates):
-            idxs = np.flatnonzero(dates == d_val)
-            prob += (
-                pulp.lpSum(dis_ac[int(i)] * dt for i in idxs) <= daily_dis_limit_mwh,
-                f"daily_cyc_{d_idx}",
-            )
+            if wt_policy == "salvage_value" and abs(salvage_val) > 1e-12:
+                obj_terms.append(salvage_val * e_var[T - 1])
+            elif wt_policy == "target_soc":
+                tgt = phys.soc_init_mwh if wt_target_soc is None else float(wt_target_soc) * phys.e_rated_mwh
+                prob += e_var[T - 1] == tgt, "window_target_soc"
 
-    prob += pulp.lpSum(obj_terms), "Total_Net_Market_Revenue"
+    # Optional daily equivalent cycle limit grouped by Europe/Madrid local date (§3.3)
+    if max_daily_cycles is not None and phys.active:
+        n_cyc = float(max_daily_cycles)
+        daily_lim_mwh = n_cyc * phys.cycle_ref_mwh
+        local_dates = ts_local.date
+        for d_idx, d_val in enumerate(pd.unique(local_dates)):
+            idxs = np.flatnonzero(local_dates == d_val)
+            if phys.cycle_side == "cell_dc":
+                prob += (
+                    pulp.lpSum(B_exprs[int(i)] * dt for i in idxs) <= daily_lim_mwh,
+                    f"daily_cyc_{d_idx}",
+                )
+            else:
+                prob += (
+                    pulp.lpSum(d_var[int(i)] * dt for i in idxs) <= daily_lim_mwh,
+                    f"daily_cyc_{d_idx}",
+                )
 
-    # Solve and strictly check status
-    prob.solve(solver)
-    status_str = pulp.LpStatus.get(prob.status, str(prob.status))
-    if status_str not in {"Optimal"}:
-        raise SolverError(
-            f"MILP block failed to reach Optimal status (status='{status_str}', T={T}, topo={topo_mode})."
-        )
+    prob += pulp.lpSum(obj_terms), "Window_Net_Market_Revenue"
 
-    # Extract solution arrays safely
-    def _vals(vars_list: List[pulp.LpVariable]) -> np.ndarray:
-        return np.array([float(pulp.value(v) or 0.0) for v in vars_list], dtype=float)
+    _solve_pulp_problem(prob, solver)
+    elapsed = time.perf_counter() - t_start
 
-    dis_val = _vals(dis_ac)
-    grid_ch_val = _vals(grid_ch)
-    curt_val = _vals(curt)
+    status_str, sol_status_str, native_status, actual_gap, verified_opt = (
+        _extract_solver_diagnostics(prob, backend, has_binaries, mip_gap_limit)
+    )
+
+    if status_str in {"Infeasible", "Unbounded", "Undefined"} or prob.sol_status in {
+        pulp.LpSolutionInfeasible,
+        pulp.LpSolutionNoSolutionFound,
+        pulp.LpSolutionUnbounded,
+    }:
+        return {
+            "feasible": False,
+            "status": status_str,
+            "sol_status": sol_status_str,
+            "native_status": native_status,
+            "actual_mip_gap": actual_gap,
+            "verified_optimal": False,
+            "solve_time_sec": elapsed,
+        }
+
+    def _vals(vlist: List[pulp.LpVariable]) -> np.ndarray:
+        return np.array([float(pulp.value(v) or 0.0) for v in vlist], dtype=float)
+
+    y_val = _vals(y_var)
+    c_val = _vals(c_var)
+    m_val = _vals(m_var)
+    d_val = _vals(d_var)
     e_val = _vals(e_var)
 
     if topo_mode == "AC":
-        pv_grid_ac = _vals(pv_grid)
-        pv_ch_val = _vals(pv_ch)
-        bess_ch_total = pv_ch_val + grid_ch_val
+        x_val = _vals(x_var)
+        z_val = np.zeros(T, dtype=float)
+        cell_ch_mw = phys.eta_ch_ac * (y_val + m_val)
+        cell_dis_mw = (1.0 / phys.eta_dis_ac) * d_val
+        pv_to_bess_ac_eq = y_val
     else:
-        pv_inv_dc = _vals(pv_inv)
-        pv_grid_ac = pv_inv_dc * eta_inv
-        pv_ch_val = _vals(pv_ch_dc)  # DC side PV power sent to battery DC/DC
-        bess_ch_total = pv_ch_val * eta_pv_dcdc + grid_ch_val * eta_inv_rect
+        z_val = _vals(z_var)
+        x_val = phys.eta_inv * z_val
+        a_val = y_val + phys.eta_rect * m_val
+        cell_ch_mw = phys.eta_batt_ch * phys.eta_dcdc_ch * a_val
+        cell_dis_mw = (1.0 / phys.eta_out) * d_val
+        pv_to_bess_ac_eq = phys.eta_inv * y_val
 
-    poi_exp_val = pv_grid_ac + dis_val
+    s_val = x_val + d_val
 
     return {
+        "feasible": True,
         "status": status_str,
-        "objective_eur": float(pulp.value(prob.objective) or 0.0),
-        "pv_to_grid_ac_mw": pv_grid_ac,
-        "pv_to_bess_mw": pv_ch_val,
-        "pv_curt_mw": curt_val,
-        "grid_to_bess_ac_mw": grid_ch_val,
-        "bess_charge_mw": bess_ch_total,
-        "bess_discharge_ac_mw": dis_val,
-        "poi_export_ac_mw": poi_exp_val,
+        "sol_status": sol_status_str,
+        "native_status": native_status,
+        "actual_mip_gap": actual_gap,
+        "verified_optimal": verified_opt,
+        "solve_time_sec": elapsed,
+        "pv_to_grid_ac_mw": x_val,
+        "pv_to_inv_dc_mw": z_val,
+        "pv_to_bess_mw": y_val,
+        "pv_to_bess_ac_equiv_mw": pv_to_bess_ac_eq,
+        "pv_curt_bus_mw": c_val,
+        "grid_to_bess_ac_mw": m_val,
+        "bess_discharge_ac_mw": d_val,
+        "poi_export_ac_mw": s_val,
+        "cell_charge_mw": cell_ch_mw,
+        "cell_discharge_mw": cell_dis_mw,
         "soc_mwh": e_val,
     }
 
 
-def solve_dispatch(dataset: TimeSeriesDataset, cfg: Dict[str, Any]) -> DispatchResult:
-    """Solve full PV+BESS market dispatch using either monthly rolling or full-horizon MILP."""
+def _compute_h_max_export(dataset: TimeSeriesDataset, cfg: Dict[str, Any], poi: Dict[str, np.ndarray]) -> np.ndarray:
+    pv_dc = np.clip(dataset.df["PV_DC_Avail_MW"].to_numpy(dtype=float), 0.0, None)
+    topo = cfg["topology"]
+    topo_mode = str(topo["mode"]).upper()
+    if topo_mode == "AC":
+        a_t = np.minimum(
+            float(topo.get("pv_inverter_eff", 0.985)) * pv_dc,
+            float(topo.get("pv_inverter_ac_limit_mw", topo["poi_gen_limit_mw"])),
+        )
+        return np.minimum(a_t, poi["g_bar"])
+    eta_i = float(topo.get("shared_inverter_eff", 0.985))
+    return np.minimum(eta_i * pv_dc, poi["g_bar"])
+
+
+def solve_dispatch(
+    dataset: TimeSeriesDataset,
+    cfg: Dict[str, Any],
+    solve_mode_override: Optional[str] = None,
+) -> DispatchResult:
+    """Solve PV+BESS dispatch via rolling_2d (Europe/Madrid trading days) or full-horizon MILP."""
     t0 = time.perf_counter()
     df = dataset.df
     dt = dataset.dt_hours
     T = dataset.n_slots
 
-    pv_avail = np.clip(df["PV_Avail_MW"].to_numpy(dtype=float), 0.0, None)
+    pv_dc = np.clip(df["PV_DC_Avail_MW"].to_numpy(dtype=float), 0.0, None)
     da_price = df["DA_Price_EUR_MWh"].to_numpy(dtype=float)
-
-    chg_cfg = cfg["charge_mode"]
-    chg_mode = str(chg_cfg["mode"]).lower()
-    if chg_mode == "pv_only":
-        poi_dem = np.zeros(T, dtype=float)
-    elif chg_mode == "grid_allowed":
-        if dataset.has_poi_dem_col:
-            poi_dem = np.clip(df["POI_Dem_Limit_MW"].to_numpy(dtype=float), 0.0, None)
-        else:
-            poi_dem = np.full(T, float(chg_cfg.get("poi_dem_limit_mw", 0.0)), dtype=float)
-    else:
-        raise ValueError(f"Unsupported charge_mode: {chg_mode}")
-
-    curt_flag = (
-        df["Curtail_Grid_Flag"].to_numpy(dtype=int)
-        if dataset.has_curtail_flag_col
-        else np.zeros(T, dtype=int)
-    )
-
-    bess = cfg["bess"]
-    e_max = float(bess["energy_mwh"])
-    soc_init_mwh = float(bess["soc_init"]) * e_max
-    soc_end_cfg = bess.get("soc_end_min")
-    soc_end_min_mwh = soc_init_mwh if soc_end_cfg is None else float(soc_end_cfg) * e_max
+    pricing = compute_market_prices(da_price, dataset.ts_local, cfg["market"])
+    poi = resolve_poi_limits(dataset, cfg)
+    phys = resolve_bess_physics(cfg)
+    h_max_export = _compute_h_max_export(dataset, cfg, poi)
 
     solver_cfg = cfg.get("solver", {})
-    solve_mode = str(solver_cfg.get("solve_mode", "monthly")).lower()
-    solver, solver_name = _build_solver(solver_cfg)
+    requested_solver = str(solver_cfg.get("name", "highs")).lower()
+    solver, backend, fallback_reason = _build_solver(solver_cfg)
+    solve_mode = str(solve_mode_override or solver_cfg.get("solve_mode", "rolling_2d")).lower()
+    window_days = max(1, int(solver_cfg.get("window_days", 2)))
+    step_days = max(1, int(solver_cfg.get("step_days", 1)))
 
-    # Identify month blocks
-    ym_series = df["Timestamp"].dt.to_period("M")
-    unique_months = list(pd.unique(ym_series))
+    # Group slot indices by Europe/Madrid local trading day (§5.1, §5.2)
+    local_dates = dataset.ts_local.date
+    unique_dates = list(pd.unique(local_dates))
+    day_bounds: List[tuple[int, int]] = []
+    for d_val in unique_dates:
+        idxs = np.flatnonzero(local_dates == d_val)
+        day_bounds.append((int(idxs[0]), int(idxs[-1]) + 1))
 
-    if solve_mode == "full" or len(unique_months) <= 1:
-        res = _solve_block(
-            timestamps=df["Timestamp"],
-            pv_avail=pv_avail,
-            da_price=da_price,
-            poi_dem=poi_dem,
-            curt_flag=curt_flag,
+    keys = [
+        "pv_to_grid_ac_mw",
+        "pv_to_inv_dc_mw",
+        "pv_to_bess_mw",
+        "pv_to_bess_ac_equiv_mw",
+        "pv_curt_bus_mw",
+        "grid_to_bess_ac_mw",
+        "bess_discharge_ac_mw",
+        "poi_export_ac_mw",
+        "cell_charge_mw",
+        "cell_discharge_mw",
+        "soc_mwh",
+    ]
+    out_arrays = {k: np.zeros(T, dtype=float) for k in keys}
+    window_logs: List[WindowLog] = []
+    lookback_events = 0
+    used_full_fallback = False
+
+    def _slice_pricing(s: int, e: int) -> Dict[str, np.ndarray]:
+        return {
+            "da_price": pricing["da_price"][s:e],
+            "ivpee_rate": pricing["ivpee_rate"][s:e],
+            "tax_per_mwh": pricing["tax_per_mwh"][s:e],
+            "net_export_pre_tax": pricing["net_export_pre_tax"][s:e],
+            "net_export_post_tax": pricing["net_export_post_tax"][s:e],
+            "net_import_cost": pricing["net_import_cost"][s:e],
+        }
+
+    def _run_full(note: str = "") -> None:
+        res = _solve_window(
+            ts_local=dataset.ts_local,
+            pv_dc=pv_dc,
+            pricing=pricing,
+            g_bar=poi["g_bar"],
+            m_bar=poi["m_bar"],
+            h_max_export=h_max_export,
+            curt_flag=poi["curt_flag"],
             dt=dt,
             cfg=cfg,
-            soc_init_mwh=soc_init_mwh,
-            soc_end_min_mwh=soc_end_min_mwh,
+            phys=phys,
+            soc_init_mwh=phys.soc_init_mwh,
+            is_final_window=True,
             solver=solver,
+            backend=backend,
         )
-        blocks_solved = 1
-        actual_mode = "full" if solve_mode == "full" else "monthly(1-block)"
-        out_arrays = res
-        total_obj = res["objective_eur"]
-    elif solve_mode == "monthly":
-        # Monthly rolling with 24h lookahead overlap to prevent month-end myopic SOC draining
-        lookahead_slots = dataset.slots_per_day
-        keys = [
-            "pv_to_grid_ac_mw",
-            "pv_to_bess_mw",
-            "pv_curt_mw",
-            "grid_to_bess_ac_mw",
-            "bess_charge_mw",
-            "bess_discharge_ac_mw",
-            "poi_export_ac_mw",
-            "soc_mwh",
-        ]
-        out_arrays = {k: np.zeros(T, dtype=float) for k in keys}
-        cur_soc_mwh = soc_init_mwh
-        blocks_solved = 0
+        window_logs.append(
+            WindowLog(
+                window_idx=len(window_logs),
+                backend=backend,
+                fallback_reason=fallback_reason,
+                start_idx=0,
+                end_idx=T,
+                commit_start_idx=0,
+                commit_end_idx=T,
+                n_window_slots=T,
+                n_commit_slots=T,
+                start_local=str(dataset.ts_local[0]),
+                end_local=str(dataset.ts_local[-1]),
+                status=res["status"],
+                sol_status=res["sol_status"],
+                native_status=res["native_status"],
+                actual_mip_gap=res["actual_mip_gap"],
+                verified_optimal=res["verified_optimal"],
+                solve_time_sec=res["solve_time_sec"],
+                note=note,
+            )
+        )
+        if not res["feasible"]:
+            raise SolverError(
+                f"Full-horizon MILP infeasible/failed (status={res['status']}, native={res['native_status']})."
+            )
+        for k in keys:
+            out_arrays[k][:] = res[k]
 
-        ym_vals = ym_series.to_numpy()
-        for m_idx, ym in enumerate(unique_months):
-            m_indices = np.flatnonzero(ym_vals == ym)
-            start_i = int(m_indices[0])
-            end_i = int(m_indices[-1]) + 1  # exclusive
-            is_last = m_idx == len(unique_months) - 1
-            win_end = end_i if is_last else min(T, end_i + lookahead_slots)
+    if solve_mode == "full" or len(unique_dates) <= window_days:
+        _run_full(note="single_horizon")
+        actual_solve_mode = "full" if solve_mode == "full" else f"rolling_2d(single_window:{len(unique_dates)}d)"
+    elif solve_mode == "rolling_2d":
+        actual_solve_mode = "rolling_2d"
+        n_days_local = len(day_bounds)
+        d_ptr = 0
+        # Track start-of-day SOC for every local day to allow backward lookback replacement
+        day_start_soc: Dict[int, float] = {0: phys.soc_init_mwh}
 
-            res = _solve_block(
-                timestamps=df["Timestamp"].iloc[start_i:win_end].reset_index(drop=True),
-                pv_avail=pv_avail[start_i:win_end],
-                da_price=da_price[start_i:win_end],
-                poi_dem=poi_dem[start_i:win_end],
-                curt_flag=curt_flag[start_i:win_end],
+        while d_ptr < n_days_local:
+            win_end_day = min(n_days_local, d_ptr + window_days)
+            win_start = day_bounds[d_ptr][0]
+            win_end = day_bounds[win_end_day - 1][1]
+            is_final = win_end == T
+
+            if is_final:
+                commit_end_day = n_days_local
+            else:
+                commit_end_day = min(n_days_local, d_ptr + step_days)
+            commit_end = day_bounds[commit_end_day - 1][1]
+
+            cur_soc = day_start_soc[d_ptr]
+            res = _solve_window(
+                ts_local=dataset.ts_local[win_start:win_end],
+                pv_dc=pv_dc[win_start:win_end],
+                pricing=_slice_pricing(win_start, win_end),
+                g_bar=poi["g_bar"][win_start:win_end],
+                m_bar=poi["m_bar"][win_start:win_end],
+                h_max_export=h_max_export[win_start:win_end],
+                curt_flag=poi["curt_flag"][win_start:win_end],
                 dt=dt,
                 cfg=cfg,
-                soc_init_mwh=cur_soc_mwh,
-                soc_end_min_mwh=soc_end_min_mwh if is_last else None,
+                phys=phys,
+                soc_init_mwh=cur_soc,
+                is_final_window=is_final,
                 solver=solver,
+                backend=backend,
             )
-            keep_n = end_i - start_i
-            for k in keys:
-                out_arrays[k][start_i:end_i] = res[k][:keep_n]
-            cur_soc_mwh = float(out_arrays["soc_mwh"][end_i - 1])
-            blocks_solved += 1
 
-        actual_mode = "monthly"
-        # Recompute exact objective over kept horizon
-        market = cfg["market"]
-        _, p_exp_net = compute_effective_export_price(
-            da_price,
-            float(market.get("ivpee_rate", 0.07)),
-            float(market.get("market_fee_eur_mwh", 0.03)),
-            float(market.get("gen_access_toll_eur_mwh", 0.50)),
-        )
-        p_imp_net = da_price + float(market.get("market_fee_eur_mwh", 0.03)) + float(
-            market.get("grid_charge_tariff_eur_mwh", 0.0)
-        )
-        c_deg = float(bess.get("deg_cost_eur_mwh", 0.0))
-        total_obj = float(
-            np.sum(
-                p_exp_net * out_arrays["poi_export_ac_mw"] * dt
-                - p_imp_net * out_arrays["grid_to_bess_ac_mw"] * dt
-                - c_deg * out_arrays["bess_discharge_ac_mw"] * dt
-            )
-        )
+            if res["feasible"]:
+                keep_n = commit_end - win_start
+                for k in keys:
+                    out_arrays[k][win_start:commit_end] = res[k][:keep_n]
+                for d_commit in range(d_ptr, commit_end_day):
+                    if d_commit + 1 < n_days_local:
+                        end_slot_d = day_bounds[d_commit][1] - 1
+                        day_start_soc[d_commit + 1] = float(out_arrays["soc_mwh"][end_slot_d])
+
+                window_logs.append(
+                    WindowLog(
+                        window_idx=len(window_logs),
+                        backend=backend,
+                        fallback_reason=fallback_reason,
+                        start_idx=win_start,
+                        end_idx=win_end,
+                        commit_start_idx=win_start,
+                        commit_end_idx=commit_end,
+                        n_window_slots=win_end - win_start,
+                        n_commit_slots=keep_n,
+                        start_local=str(dataset.ts_local[win_start]),
+                        end_local=str(dataset.ts_local[win_end - 1]),
+                        status=res["status"],
+                        sol_status=res["sol_status"],
+                        native_status=res["native_status"],
+                        actual_mip_gap=res["actual_mip_gap"],
+                        verified_optimal=res["verified_optimal"],
+                        solve_time_sec=res["solve_time_sec"],
+                        note="final_window" if is_final else "",
+                    )
+                )
+                d_ptr = commit_end_day
+            else:
+                # Backward lookback expansion (§5.4)
+                window_logs.append(
+                    WindowLog(
+                        window_idx=len(window_logs),
+                        backend=backend,
+                        fallback_reason=fallback_reason,
+                        start_idx=win_start,
+                        end_idx=win_end,
+                        commit_start_idx=win_start,
+                        commit_end_idx=win_start,
+                        n_window_slots=win_end - win_start,
+                        n_commit_slots=0,
+                        start_local=str(dataset.ts_local[win_start]),
+                        end_local=str(dataset.ts_local[win_end - 1]),
+                        status=res["status"],
+                        sol_status=res["sol_status"],
+                        native_status=res["native_status"],
+                        actual_mip_gap=res["actual_mip_gap"],
+                        verified_optimal=False,
+                        solve_time_sec=res["solve_time_sec"],
+                        note="infeasible_trigger_lookback",
+                    )
+                )
+                recovered = False
+                back_step = 1
+                while d_ptr - back_step >= 0:
+                    lb_day = max(0, d_ptr - back_step)
+                    lb_start = day_bounds[lb_day][0]
+                    lb_soc = day_start_soc[lb_day]
+                    lb_res = _solve_window(
+                        ts_local=dataset.ts_local[lb_start:win_end],
+                        pv_dc=pv_dc[lb_start:win_end],
+                        pricing=_slice_pricing(lb_start, win_end),
+                        g_bar=poi["g_bar"][lb_start:win_end],
+                        m_bar=poi["m_bar"][lb_start:win_end],
+                        h_max_export=h_max_export[lb_start:win_end],
+                        curt_flag=poi["curt_flag"][lb_start:win_end],
+                        dt=dt,
+                        cfg=cfg,
+                        phys=phys,
+                        soc_init_mwh=lb_soc,
+                        is_final_window=is_final,
+                        solver=solver,
+                        backend=backend,
+                    )
+                    if lb_res["feasible"]:
+                        keep_n = commit_end - lb_start
+                        for k in keys:
+                            out_arrays[k][lb_start:commit_end] = lb_res[k][:keep_n]
+                        for d_commit in range(lb_day, commit_end_day):
+                            if d_commit + 1 < n_days_local:
+                                end_slot_d = day_bounds[d_commit][1] - 1
+                                day_start_soc[d_commit + 1] = float(out_arrays["soc_mwh"][end_slot_d])
+                        lookback_events += 1
+                        window_logs.append(
+                            WindowLog(
+                                window_idx=len(window_logs),
+                                backend=backend,
+                                fallback_reason=fallback_reason,
+                                start_idx=lb_start,
+                                end_idx=win_end,
+                                commit_start_idx=lb_start,
+                                commit_end_idx=commit_end,
+                                n_window_slots=win_end - lb_start,
+                                n_commit_slots=keep_n,
+                                start_local=str(dataset.ts_local[lb_start]),
+                                end_local=str(dataset.ts_local[win_end - 1]),
+                                status=lb_res["status"],
+                                sol_status=lb_res["sol_status"],
+                                native_status=lb_res["native_status"],
+                                actual_mip_gap=lb_res["actual_mip_gap"],
+                                verified_optimal=lb_res["verified_optimal"],
+                                solve_time_sec=lb_res["solve_time_sec"],
+                                note=f"lookback_replaced_days_{lb_day}_to_{commit_end_day - 1}",
+                            )
+                        )
+                        d_ptr = commit_end_day
+                        recovered = True
+                        break
+                    if lb_day == 0:
+                        break
+                    back_step *= 2
+
+                if not recovered:
+                    # Full-horizon fallback
+                    used_full_fallback = True
+                    actual_solve_mode = "full_fallback_from_rolling_2d"
+                    _run_full(note="full_fallback_after_rolling_infeasible")
+                    break
     else:
-        raise ValueError(f"Unsupported solve_mode: {solve_mode}. Use 'monthly' or 'full'.")
+        raise ValueError(f"Unsupported solve_mode: {solve_mode}. Use 'rolling_2d' or 'full'.")
 
-    # Build rich dispatch DataFrame
-    market = cfg["market"]
-    ivpee = float(market.get("ivpee_rate", 0.07))
-    c_fee = float(market.get("market_fee_eur_mwh", 0.03))
-    c_toll = float(market.get("gen_access_toll_eur_mwh", 0.50))
-    c_grid_chg = float(market.get("grid_charge_tariff_eur_mwh", 0.0))
-    c_deg = float(bess.get("deg_cost_eur_mwh", 0.0))
+    # Recompute slot-by-slot revenues from committed dispatch only (never summing overlapping window objectives!)
+    c_deg = float(cfg["bess"].get("deg_cost_eur_mwh", 0.0))
+    s_arr = out_arrays["poi_export_ac_mw"]
+    m_arr = out_arrays["grid_to_bess_ac_mw"]
+    d_arr = out_arrays["bess_discharge_ac_mw"]
 
-    _, p_exp_net = compute_effective_export_price(da_price, ivpee, c_fee, c_toll)
-    p_imp_net = da_price + c_fee + c_grid_chg
+    slot_pre_tax = (
+        pricing["net_export_pre_tax"] * s_arr
+        - pricing["net_import_cost"] * m_arr
+        - c_deg * d_arr
+    ) * dt
+    slot_tax = pricing["tax_per_mwh"] * s_arr * dt
+    slot_post_tax = slot_pre_tax - slot_tax
 
-    slot_exp_rev_net = p_exp_net * out_arrays["poi_export_ac_mw"] * dt
-    slot_imp_cost = p_imp_net * out_arrays["grid_to_bess_ac_mw"] * dt
-    slot_deg_cost = c_deg * out_arrays["bess_discharge_ac_mw"] * dt
-    slot_net_rev = slot_exp_rev_net - slot_imp_cost - slot_deg_cost
-
-    soc_pct = out_arrays["soc_mwh"] / e_max if e_max > 1e-9 else np.zeros(T)
+    soc_pu = out_arrays["soc_mwh"] / phys.e_rated_mwh if phys.e_rated_mwh > 1e-9 else np.zeros(T)
 
     ts_out = pd.DataFrame(
         {
-            "Timestamp": df["Timestamp"].values,
-            "PV_Avail_MW": pv_avail,
+            "Timestamp_UTC": dataset.ts_utc,
+            "Timestamp_Local": dataset.ts_local,
+            "Local_Date": dataset.ts_local.date,
+            "PV_DC_Avail_MW": pv_dc,
             "DA_Price_EUR_MWh": da_price,
-            "POI_Dem_Limit_MW": poi_dem,
-            "Curtail_Grid_Flag": curt_flag,
+            "IVPEE_Rate": pricing["ivpee_rate"],
+            "POI_Gen_Cap_MW": poi["g_bar"],
+            "POI_Dem_Cap_MW": poi["m_bar"],
+            "Curtail_Grid_Flag": poi["curt_flag"],
             "PV_to_Grid_AC_MW": out_arrays["pv_to_grid_ac_mw"],
+            "PV_to_Inv_DC_MW": out_arrays["pv_to_inv_dc_mw"],
             "PV_to_BESS_MW": out_arrays["pv_to_bess_mw"],
-            "PV_Curtail_MW": out_arrays["pv_curt_mw"],
-            "Grid_to_BESS_AC_MW": out_arrays["grid_to_bess_ac_mw"],
-            "BESS_Charge_MW": out_arrays["bess_charge_mw"],
-            "BESS_Discharge_AC_MW": out_arrays["bess_discharge_ac_mw"],
-            "POI_Export_AC_MW": out_arrays["poi_export_ac_mw"],
+            "PV_to_BESS_AC_Equiv_MW": out_arrays["pv_to_bess_ac_equiv_mw"],
+            "PV_Curtail_Bus_MW": out_arrays["pv_curt_bus_mw"],
+            "Grid_to_BESS_AC_MW": m_arr,
+            "BESS_Discharge_AC_MW": d_arr,
+            "POI_Export_AC_MW": s_arr,
+            "Cell_Charge_MW": out_arrays["cell_charge_mw"],
+            "Cell_Discharge_MW": out_arrays["cell_discharge_mw"],
             "SOC_MWh": out_arrays["soc_mwh"],
-            "SOC_pu": soc_pct,
-            "Slot_Net_Rev_EUR": slot_net_rev,
+            "SOC_pu": soc_pu,
+            "Slot_Pre_Tax_Rev_EUR": slot_pre_tax,
+            "Slot_IVPEE_Tax_EUR": slot_tax,
+            "Slot_Post_Tax_Rev_EUR": slot_post_tax,
         }
     )
 
-    elapsed = time.perf_counter() - t0
+    committed_logs = [w for w in window_logs if w.n_commit_slots > 0]
+    all_verified = bool(committed_logs) and all(w.verified_optimal for w in committed_logs)
+    gaps = [w.actual_mip_gap for w in committed_logs if w.actual_mip_gap is not None]
+    max_gap = max(gaps) if gaps else None
+
+    overall_status = "Optimal_Verified" if all_verified else "Unverified_Or_Suboptimal"
+
     return DispatchResult(
         timeseries=ts_out,
-        solver_name=solver_name,
-        solve_mode=actual_mode,
-        status="Optimal",
-        solve_time_sec=elapsed,
-        objective_eur=total_obj,
-        blocks_solved=blocks_solved,
+        solver_name=backend,
+        requested_solver=requested_solver,
+        solver_fallback_reason=fallback_reason,
+        solve_mode=solve_mode,
+        actual_solve_mode=actual_solve_mode,
+        status=overall_status,
+        all_windows_verified_optimal=all_verified,
+        max_mip_gap=max_gap,
+        solve_time_sec=time.perf_counter() - t0,
+        recomputed_net_rev_eur=float(np.sum(slot_post_tax)),
+        recomputed_pre_tax_rev_eur=float(np.sum(slot_pre_tax)),
+        blocks_solved=len(committed_logs),
+        lookback_events=lookback_events,
+        used_full_fallback=used_full_fallback,
+        window_logs=window_logs,
     )

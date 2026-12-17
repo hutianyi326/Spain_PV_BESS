@@ -1,4 +1,4 @@
-"""CLI entry point for Spain Utility-Scale PV + BESS MILP Optimizer (v1.0)."""
+"""CLI entry point for Spain Utility-Scale PV + BESS MILP Optimizer (v1.1)."""
 
 from __future__ import annotations
 
@@ -7,13 +7,13 @@ import copy
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from src.baseline import compute_pv_baseline
+from src.baseline import compute_baselines
 from src.data_loader import DataValidationError, deep_merge_config, load_config, load_timeseries
 from src.exporter import export_matrix_comparison, export_run_results
 from src.input_check import validate_inputs
-from src.metrics import compute_metrics
+from src.metrics import compute_metrics, compute_rolling_gap
 from src.milp_core import SolverError, solve_dispatch
 
 
@@ -22,33 +22,38 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "default_conf
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Spain Utility-Scale PV + BESS (Hibridacion) MILP Optimizer (v1.0: OMIE Spot + Curtailment/Clipping)",
+        description="Spain Utility-Scale PV + BESS (Hibridacion) MILP Optimizer (v1.1)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
   python run_spain_pv_bess.py --input data/sample_input_15min.csv --check
-  python run_spain_pv_bess.py --input data/sample_input_15min.csv --topology AC --charge-mode pv_only
-  python run_spain_pv_bess.py --input data/sample_input_15min.csv --matrix
+  python run_spain_pv_bess.py --input data/sample_input_15min.csv --config config/catral_phase1.yaml
+  python run_spain_pv_bess.py --input data/sample_input_15min.csv --matrix --compare-full
         """,
     )
     parser.add_argument("--input", type=str, required=True, help="Path to CSV or Excel time-series file")
     parser.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_PATH), help="Path to YAML config file")
     parser.add_argument("--sheet", type=str, default="0", help="Excel sheet name or 0-based index (default: 0)")
-    parser.add_argument("--dt-hours", type=float, default=None, help="Override timestep hours (e.g. 0.25 or 1.0)")
+    parser.add_argument("--dt-hours", type=float, default=None, help="Override timestep hours (0.25 or 1.0)")
+    parser.add_argument("--naive-tz", type=str, default="UTC", help="Timezone for naive timestamps (default: UTC)")
 
     # Scenario overrides
     parser.add_argument("--topology", type=str, choices=["AC", "DC"], default=None, help="Override topology.mode")
     parser.add_argument("--charge-mode", type=str, choices=["pv_only", "grid_allowed"], default=None, help="Override charge_mode.mode")
     parser.add_argument("--poi-gen-mw", type=float, default=None, help="Override topology.poi_gen_limit_mw")
-    parser.add_argument("--inv-ac-mw", type=float, default=None, help="Override topology.inverter_ac_limit_mw (DC mode)")
     parser.add_argument("--power-mw", type=float, default=None, help="Override bess.power_mw")
     parser.add_argument("--energy-mwh", type=float, default=None, help="Override bess.energy_mwh")
-    parser.add_argument("--solve-mode", type=str, choices=["monthly", "full"], default=None, help="Override solver.solve_mode")
+    parser.add_argument("--energy-basis", type=str, choices=["rated_cell_dc", "usable_cell_dc", "deliverable_ac"], default=None)
+    parser.add_argument("--power-basis", type=str, choices=["pcs_ac", "bus_dc", "battery_dc"], default=None)
+    parser.add_argument("--ivpee-mode", type=str, choices=["reference_year", "calendar", "fixed"], default=None)
+    parser.add_argument("--reference-year", type=int, default=None)
+    parser.add_argument("--solve-mode", type=str, choices=["rolling_2d", "full"], default=None, help="Override solver.solve_mode")
     parser.add_argument("--solver", type=str, choices=["highs", "cbc"], default=None, help="Override solver.name")
 
     # Execution controls
     parser.add_argument("--check", action="store_true", help="Run input & config diagnostic checks only")
     parser.add_argument("--matrix", action="store_true", help="Run all 4 combinations: AC/DC x pv_only/grid_allowed")
+    parser.add_argument("--compare-full", action="store_true", help="Also run full-horizon reference solve to compute rolling gap")
     parser.add_argument("--output-dir", type=str, default=None, help="Output directory path")
     return parser.parse_args()
 
@@ -58,20 +63,27 @@ def _apply_cli_overrides(cfg: Dict[str, Any], args: argparse.Namespace) -> Dict[
         "topology": {},
         "charge_mode": {},
         "bess": {},
+        "market": {},
         "solver": {},
     }
     if args.topology is not None:
         overrides["topology"]["mode"] = args.topology
     if args.poi_gen_mw is not None:
         overrides["topology"]["poi_gen_limit_mw"] = args.poi_gen_mw
-    if args.inv_ac_mw is not None:
-        overrides["topology"]["inverter_ac_limit_mw"] = args.inv_ac_mw
     if args.charge_mode is not None:
         overrides["charge_mode"]["mode"] = args.charge_mode
     if args.power_mw is not None:
         overrides["bess"]["power_mw"] = args.power_mw
     if args.energy_mwh is not None:
         overrides["bess"]["energy_mwh"] = args.energy_mwh
+    if args.energy_basis is not None:
+        overrides["bess"]["energy_basis"] = args.energy_basis
+    if args.power_basis is not None:
+        overrides["bess"]["power_basis"] = args.power_basis
+    if args.ivpee_mode is not None:
+        overrides["market"]["ivpee_mode"] = args.ivpee_mode
+    if args.reference_year is not None:
+        overrides["market"]["reference_year"] = args.reference_year
     if args.solve_mode is not None:
         overrides["solver"]["solve_mode"] = args.solve_mode
     if args.solver is not None:
@@ -79,33 +91,78 @@ def _apply_cli_overrides(cfg: Dict[str, Any], args: argparse.Namespace) -> Dict[
     return deep_merge_config(cfg, overrides)
 
 
-def _print_summary(label: str, summary: Dict[str, Any]) -> None:
+def _print_summary(label: str, summary: Dict[str, Any], rolling_gap: Optional[Dict[str, Any]]) -> None:
     print(f"\n--- Scenario: {label} ({summary['topology_mode']} | {summary['charge_mode']}) ---")
-    print(f"  Solver: {summary['solver_name']} ({summary['solve_mode']}), status={summary['solver_status']}, time={summary['solve_time_sec']:.2f}s")
-    print(f"  PV Available:           {summary['pv_avail_mwh']:10.2f} MWh")
-    print(f"  POI Total Export:       {summary['poi_export_mwh']:10.2f} MWh (PV direct: {summary['pv_to_grid_mwh']:.2f}, BESS dis: {summary['bess_discharge_mwh']:.2f})")
-    print(f"  PV -> BESS Charge:      {summary['pv_to_bess_mwh']:10.2f} MWh | Grid -> BESS: {summary['grid_to_bess_mwh']:.2f} MWh")
-    print(f"  Curtailment Reduced:    {summary['curtailment_reduction_mwh']:10.2f} MWh (remaining: {summary['pv_curt_mwh']:.2f} MWh)")
-    print(f"  Pure-PV Net Rev:        {summary['baseline_pv_net_rev_eur']:10.2f} EUR")
-    print(f"  Hybrid Net Market Rev:  {summary['hybrid_net_market_rev_eur']:10.2f} EUR")
-    print(f"  Incremental Value:      {summary['incremental_net_rev_eur']:+10.2f} EUR ({summary['incremental_rev_pct']:+.2f}%)")
-    print(f"  IVPEE Tax:              {summary['ivpee_tax_eur']:10.2f} EUR | Grid Chg Cost: {summary['total_grid_charge_cost_eur']:.2f} EUR")
-    print(f"  Cycles (rated/usable):  {summary['equiv_cycles_rated']:.2f} / {summary['equiv_cycles_usable']:.2f} | Mutex violations (BESS/POI): {summary['simul_bess_charge_discharge_slots']}/{summary['simul_poi_export_import_slots']}")
+    print(
+        f"  Solver: {summary['solver_backend']} ({summary['solve_mode_actual']}), "
+        f"status={summary['solver_status']}, blocks={summary['blocks_solved']}, "
+        f"time={summary['solve_time_sec']:.2f}s, audit_pass={summary['acceptance_audit_passed']}"
+    )
+    print(f"  IVPEE: {summary['ivpee_mode']} (applied: {summary['ivpee_rates_applied']}) | Tax: {summary['ivpee_tax_eur']:.2f} EUR")
+    print(
+        f"  R0 (Original PV):       {summary['r0_original_post_tax_eur']:10.2f} EUR "
+        f"(pre-tax: {summary['r0_original_pre_tax_eur']:.2f})"
+    )
+    print(
+        f"  R1 (No-BESS Target):    {summary['r1_no_bess_post_tax_eur']:10.2f} EUR "
+        f"(Delta_Topo: {summary['delta_r_topology_post_tax_eur']:+.2f})"
+    )
+    print(
+        f"  R2 (Hybrid Total):      {summary['r2_hybrid_post_tax_eur']:10.2f} EUR "
+        f"(Delta_BESS: {summary['delta_r_bess_post_tax_eur']:+.2f} | Delta_Total: {summary['delta_r_total_post_tax_eur']:+.2f})"
+    )
+    print(
+        f"  Attribution (MWh AC):   U1_clip={summary['u1_inv_clip_recovery_mwh']:.2f}, "
+        f"U2_poi={summary['u2_poi_limit_recovery_mwh']:.2f}, U3_flag={summary['u3_grid_flag_recovery_mwh']:.2f}, "
+        f"U4_econ={summary['u4_econ_curt_recovery_mwh']:.2f}, Shift={summary['pv_normal_shift_mwh']:.2f}"
+    )
+    print(
+        f"  SOC (start->end):       {summary['soc_start_mwh']:.3f} -> {summary['soc_end_mwh']:.3f} MWh "
+        f"(dE={summary['delta_soc_mwh']:+.5f}) | Cycles: {summary['equiv_cycles']:.2f} ({summary['cycle_side']}/{summary['cycle_basis']})"
+    )
+    if rolling_gap is not None:
+        r2_pct = f"{rolling_gap['r2_gap_pct']:.2f}%" if rolling_gap["r2_gap_pct"] is not None else "N/A"
+        b_pct = f"{rolling_gap['delta_r_bess_gap_pct']:.2f}%" if rolling_gap["delta_r_bess_gap_pct"] is not None else "N/A"
+        print(
+            f"  Rolling vs Full Gap:    R2_gap={rolling_gap['r2_gap_eur']:+.2f} EUR ({r2_pct}) | "
+            f"BESS_gap={rolling_gap['delta_r_bess_gap_eur']:+.2f} EUR ({b_pct}) "
+            f"[ref_verified={rolling_gap['full_reference_verified']}]"
+        )
 
 
-def run_single(dataset, cfg: Dict[str, Any], out_dir: Path, label: str) -> Dict[str, Any]:
+def run_single(
+    dataset,
+    cfg: Dict[str, Any],
+    out_dir: Path,
+    label: str,
+    compare_full: bool = False,
+) -> Dict[str, Any]:
     report = validate_inputs(dataset, cfg)
     if not report.ok:
         print(report.format_text())
         raise DataValidationError(f"Validation failed for scenario '{label}'.")
 
-    baseline = compute_pv_baseline(dataset, cfg)
+    baselines = compute_baselines(dataset, cfg)
     dispatch = solve_dispatch(dataset, cfg)
-    metrics = compute_metrics(dataset, cfg, baseline, dispatch)
-    files = export_run_results(out_dir, label, cfg, baseline, dispatch, metrics)
-    _print_summary(label, metrics["summary"])
+    metrics = compute_metrics(dataset, cfg, baselines, dispatch)
+
+    rolling_gap: Optional[Dict[str, Any]] = None
+    if compare_full and dispatch.solve_mode != "full":
+        full_dispatch = solve_dispatch(dataset, cfg, solve_mode_override="full")
+        full_metrics = compute_metrics(dataset, cfg, baselines, full_dispatch)
+        rolling_gap = compute_rolling_gap(metrics, full_metrics, full_dispatch)
+
+    files = export_run_results(out_dir, label, cfg, baselines, dispatch, metrics, rolling_gap=rolling_gap)
+    _print_summary(label, metrics["summary"], rolling_gap)
     print(f"  Saved: {files['excel']}")
-    return metrics["summary"]
+
+    row = dict(metrics["summary"])
+    if rolling_gap is not None:
+        row["r2_gap_vs_full_eur"] = rolling_gap["r2_gap_eur"]
+        row["r2_gap_vs_full_pct"] = rolling_gap["r2_gap_pct"]
+        row["delta_r_bess_gap_vs_full_eur"] = rolling_gap["delta_r_bess_gap_eur"]
+        row["delta_r_bess_gap_vs_full_pct"] = rolling_gap["delta_r_bess_gap_pct"]
+    return row
 
 
 def main() -> int:
@@ -115,7 +172,14 @@ def main() -> int:
     try:
         base_cfg = load_config(args.config)
         cfg = _apply_cli_overrides(base_cfg, args)
-        dataset = load_timeseries(args.input, sheet_name=sheet, dt_hours_override=args.dt_hours)
+        tz = str(cfg.get("project", {}).get("timezone", "Europe/Madrid"))
+        dataset = load_timeseries(
+            args.input,
+            sheet_name=sheet,
+            dt_hours_override=args.dt_hours,
+            timezone=tz,
+            naive_tz=args.naive_tz,
+        )
     except (FileNotFoundError, DataValidationError, ValueError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
@@ -145,12 +209,14 @@ def main() -> int:
                 sc_cfg["topology"]["mode"] = topo_mode
                 sc_cfg["charge_mode"]["mode"] = chg_mode
                 label = f"{topo_mode}_{chg_mode}"
-                summaries.append(run_single(dataset, sc_cfg, out_dir, label))
+                summaries.append(
+                    run_single(dataset, sc_cfg, out_dir, label, compare_full=args.compare_full)
+                )
             comp_file = export_matrix_comparison(out_dir, summaries)
             print(f"\n[OK] Matrix comparison saved to: {comp_file}")
         else:
             label = f"{cfg['topology']['mode']}_{cfg['charge_mode']['mode']}"
-            run_single(dataset, cfg, out_dir, label)
+            run_single(dataset, cfg, out_dir, label, compare_full=args.compare_full)
     except (SolverError, DataValidationError, ValueError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1

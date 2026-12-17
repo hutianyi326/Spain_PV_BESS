@@ -1,0 +1,82 @@
+# Catral 试点项目首期（PSFV Aljunzarejo, Murcia）独立物理配置 · v1.1
+# 来源: solBESS_Catral试点项目_内容整理.md §2.1 & 审核报告第 6-8 章
+# 首期边界: 4.17 MWp 既有光伏 / 3.75 MW 原逆变器 / 3.5 MW 发电 POI / 3.5 MW & 7 MWh BESS / 仅光充
+# 14 MWh 扩容与电网充电需另建获批情景，不在此文件启用
+
+project:
+  name: "Catral_Phase1_PV_BESS"
+  currency: "EUR"
+  timezone: "Europe/Madrid"
+
+original_plant:
+  pv_inverter_ac_limit_mw: 3.75
+  pv_inverter_eff: 0.985
+  poi_gen_limit_mw: 3.50
+
+topology:
+  mode: "AC"
+  poi_gen_limit_mw: 3.50
+  pv_inverter_ac_limit_mw: 3.75
+  pv_inverter_eff: 0.985
+  # 若对比 DC 改造方案，暂按 3.5 MW 共用逆变器测算（需按最终设备图纸核定）
+  shared_inverter_export_mw: 3.50
+  shared_inverter_rect_mw: 3.50
+  shared_inverter_eff: 0.985
+  shared_inverter_rect_eff: 0.985
+  bess_dcdc_ch_eff: 0.99
+  bess_dcdc_dis_eff: 0.99
+
+charge_mode:
+  # 首期无需求侧用电许可，严格仅光充
+  mode: "pv_only"
+  poi_dem_permit_mw: 0.0
+  poi_dem_default_mw: 0.0
+
+bess:
+  # 7 MWh 暂按电芯额定值保守测算；若设备协议确认交流可交付 7 MWh，改为 "deliverable_ac"
+  energy_mwh: 7.0
+  energy_basis: "rated_cell_dc"
+  # 首期功率默认按交流侧功率 3.5 MW（与 POI 等值）
+  power_mw: 3.50
+  power_ch_mw: null
+  power_dis_mw: null
+  power_basis: "pcs_ac"
+  soc_min: 0.10
+  soc_max: 0.90
+  soc_init: null
+  soc_end_mode: "equal"
+  soc_end_target: null
+  eta_ch_ac: 0.92
+  eta_dis_ac: 0.92
+  eta_batt_ch: 0.94
+  eta_batt_dis: 0.94
+  delta_fcr: 0.015
+  fcr_basis_note: "1.5% FCR reserve assumption; set 0 for sensitivity without derating."
+  deg_cost_eur_mwh: 0.0
+  max_daily_cycles: 2.0
+  cycle_side: "cell_dc"
+  cycle_basis: "usable"
+
+market:
+  ivpee_mode: "reference_year"
+  reference_year: 2026
+  fixed_ivpee_rate: null
+  sell_market_fee_eur_mwh: 0.03
+  buy_market_fee_eur_mwh: 0.03
+  gen_access_toll_eur_mwh: 0.50
+  grid_charge_tariff_eur_mwh: 0.0
+  allow_economic_curtailment: true
+  fee_basis_note: "Catral Phase 1 OMIE spot baseline; IVPEE per RDL 18/2026 (2026+)."
+
+solver:
+  name: "highs"
+  solve_mode: "rolling_2d"
+  window_days: 2
+  step_days: 1
+  window_terminal_policy: "free"
+  terminal_salvage_eur_mwh: 0.0
+  terminal_target_soc: null
+  time_limit_sec: 180
+  mip_gap: 0.001
+  enforce_mutex: true
+  verbose: false

@@ -1,74 +1,108 @@
-# 西班牙地面集中式光伏配储（Hibridación）MILP 默认配置（v1.0：OMIE 现货 + 弃光/超配回收）
+# 西班牙地面集中式光伏配储（Hibridación）MILP 默认配置 · v1.1
+# 依据 DEVELOPMENT_PLAN.md (v1.1) 与审核报告第 6-8 章定稿
+
 project:
   name: "Spain_Utility_PV_BESS_Demo"
   currency: "EUR"
+  timezone: "Europe/Madrid"
+
+# 改造前原站纯光伏参数（用于计算共同原站基线 R0）
+# 跨拓扑比选（AC vs DC）时，所有方案共享同一 R0
+original_plant:
+  pv_inverter_ac_limit_mw: 50.0
+  pv_inverter_eff: 0.985
+  poi_gen_limit_mw: 50.0
 
 topology:
   # 可选: "AC" (交流耦合) | "DC" (直流耦合)
   mode: "AC"
-  # 并网点发电侧批复容量上限 P^{POI,gen} (MW)
+  # 并网点发电侧批复许可硬上限 P^{POI,gen} (MW AC)
   poi_gen_limit_mw: 50.0
-  # DC 耦合时共用混合逆变器 AC 额定功率 P^{INV,max} (MW)
-  # AC 耦合时可忽略；DC 耦合若为 null 则默认等于 poi_gen_limit_mw
-  inverter_ac_limit_mw: 50.0
-  # DC 耦合下的逆变器效率（单向逆变/整流）与光伏侧 DC/DC 效率
-  inverter_eff: 0.985
-  inverter_rect_eff: 0.985
-  pv_dcdc_eff: 0.99
+  # AC 耦合：光伏独立逆变器出口上限与效率
+  pv_inverter_ac_limit_mw: 50.0
+  pv_inverter_eff: 0.985
+  # DC 耦合：共用混合逆变器双向 AC 限额与单向效率（缺省时整流上限等于外送上限）
+  shared_inverter_export_mw: 50.0
+  shared_inverter_rect_mw: 50.0
+  shared_inverter_eff: 0.985
+  shared_inverter_rect_eff: 0.985
+  # DC 耦合：电池双向 DC/DC 变换器效率（仅计一次，不与电池本体效率重复）
+  bess_dcdc_ch_eff: 0.99
+  bess_dcdc_dis_eff: 0.99
 
 charge_mode:
   # 可选: "pv_only" (纯光伏充电) | "grid_allowed" (允许电网买电充电)
   mode: "grid_allowed"
-  # 仅在 grid_allowed 且输入数据无 POI_Dem_Limit_MW 列时生效的常数买电上限 (MW)
-  poi_dem_limit_mw: 20.0
+  # 需求侧接入许可硬上限 P^{POI,dem} (MW AC)；pv_only 下强制为 0
+  poi_dem_permit_mw: 20.0
+  # 输入缺少 POI_Dem_Limit_MW 列时的默认时变购电上限 (MW AC；null 则取 poi_dem_permit_mw)
+  poi_dem_default_mw: 20.0
 
 bess:
-  # 储能额定功率 (MW): AC 耦合指 PCS 交流额定功率；DC 耦合指 DC/DC 电池侧额定功率
-  power_mw: 20.0
-  # 储能额定容量 E^{max} (MWh)
+  # 输入容量与口径: "rated_cell_dc" | "usable_cell_dc" | "deliverable_ac"
   energy_mwh: 80.0
+  energy_basis: "rated_cell_dc"
+  # 输入功率与端口口径: "pcs_ac" | "bus_dc" | "battery_dc"
+  power_mw: 20.0
+  power_ch_mw: null
+  power_dis_mw: null
+  power_basis: "pcs_ac"
   # SOC 运行边界 (p.u.)
   soc_min: 0.10
   soc_max: 0.90
-  soc_init: 0.50
-  # 期末 SOC 下限；设为 null 表示与 soc_init 相同（严格闭环）
-  soc_end_min: null
-  # 充放电效率 (p.u.)
-  # AC 耦合：交流侧单向充/放效率（含 PCS + 电池）
-  # DC 耦合：电池本体+DC/DC 单向充/放效率（逆变器损耗已由 topology.inverter_eff 单独计入）
-  eta_ch: 0.92
-  eta_dis: 0.92
-  # 西班牙强制一次调频预留比例 delta_FCR (默认 1.5%，可设为 0 做敏感性对比)
+  # 默认期初与真实期末均回到最低允许运行 SOC（可用电量为 0）
+  # soc_init 为 null 时自动取 soc_min
+  soc_init: null
+  # 期末约束模式: "equal" (默认 e_T = e_0) | "free" (开放期末) | "min" (e_T >= soc_end_target)
+  soc_end_mode: "equal"
+  soc_end_target: null
+  # AC 耦合单向充放电效率（含 PCS + 电池本体，仅计一次）
+  eta_ch_ac: 0.92
+  eta_dis_ac: 0.92
+  # DC 耦合电池本体单向充放电效率（不含 DC/DC 和共享逆变器）
+  eta_batt_ch: 0.94
+  eta_batt_dis: 0.94
+  # 一次调频功率裕度降额 delta_FCR（1.5% 仅作西班牙并网项目假设/敏感性参数，可设 0）
   delta_fcr: 0.015
-  # 储能边际循环衰减成本 c_deg (EUR/MWh，按交流放电量计；0 表示不计衰减惩罚)
+  fcr_basis_note: "P.O. 7.1 1.5% primary reserve assumption; set 0 for no derating sensitivity"
+  # 储能边际循环衰减成本 c_deg (EUR/MWh，按交流放电量计)
   deg_cost_eur_mwh: 0.0
-  # 单日最大等效循环次数上限（null 表示不限制）
+  # 单日最大等效循环次数上限（null 表示不限）
   max_daily_cycles: 2.0
-  # 单日循环次数计算基准: "rated" (按 E_max) | "usable" (按 (soc_max - soc_min) * E_max)
-  cycle_basis: "rated"
+  # 循环统计与约束测点: "cell_dc" (电芯放电吞吐 B_t) | "ac_export" (交流出口 d_t)
+  cycle_side: "cell_dc"
+  # 循环分母基准: "usable" (w*E，可用窗口放满一次=1.0循环) | "rated" (E_rated)
+  cycle_basis: "usable"
 
 market:
-  # 西班牙发电价值税 IVPEE（默认 7%，仅对正电价上网收入征收，网充不抵扣）
-  ivpee_rate: 0.07
-  # OMIE / REE 市场交易与结算摩擦费 c_fee (EUR/MWh，买卖双边均计)
-  market_fee_eur_mwh: 0.03
-  # 发电侧接入费 Peaje de generación c_gen_toll (EUR/MWh，仅上网侧计；默认 0.5，可设为 0)
+  # IVPEE 税制模式: "reference_year" (默认) | "calendar" | "fixed"
+  # 仅内置 2026+ 税率（RDL 18/2026: 2026 Q1-Q4=6.3%/0%/4.9%/4.2%; 2027=3.5%; 2028+=0%）
+  ivpee_mode: "reference_year"
+  reference_year: 2026
+  fixed_ivpee_rate: null
+  # OMIE/REE 买卖双边交易结算费 f_t^s, f_t^b (EUR/MWh)
+  sell_market_fee_eur_mwh: 0.03
+  buy_market_fee_eur_mwh: 0.03
+  # 发电侧接入费 g_t (EUR/MWh，传统 0.50 EUR/MWh，按项目核定调整)
   gen_access_toll_eur_mwh: 0.50
-  # 电网买电过网费与系统附加费 (EUR/MWh；西班牙表前储能存储回馈电量豁免，默认 0.0)
+  # 网充附加过网费 h_t (EUR/MWh；西班牙表前储能存储回馈电量默认豁免为 0.0)
   grid_charge_tariff_eur_mwh: 0.0
-  # 负电价上网行为：允许主动弃光 (p_curt >= 0)，模型自动在负电价时避开亏损上网
+  # 允许负净价时主动经济弃光
   allow_economic_curtailment: true
+  fee_basis_note: "IVPEE per RDL 18/2026 (2026+); FTM storage grid charge Peajes/Cargos exempt (0 EUR/MWh); gen toll 0.50 EUR/MWh & market fee 0.03 EUR/MWh configurable."
 
 solver:
-  # 求解器: "highs" (推荐，需 highspy) | "cbc" (PuLP 内置兜底)
+  # 求解器: "highs" (优先) | "cbc" (回退)
   name: "highs"
-  # 求解模式: "monthly" (按月分段滚动+跨月 SOC 衔接，推荐用于全年 15min) | "full" (整段一次求解)
-  solve_mode: "monthly"
-  # 单次求解时间上限 (秒)
+  # 求解模式: "rolling_2d" (默认：2天视野、步进1天) | "full" (整段上帝视角)
+  solve_mode: "rolling_2d"
+  window_days: 2
+  step_days: 1
+  # 中间滚动窗口末端策略: "free" (默认) | "salvage_value" | "target_soc"
+  window_terminal_policy: "free"
+  terminal_salvage_eur_mwh: 0.0
+  terminal_target_soc: null
   time_limit_sec: 180
-  # MILP 相对最优间隙 (如 0.001 = 0.1%)
   mip_gap: 0.001
-  # 是否强制充放互斥与 POI 双向互斥 (强烈建议 true，负电价下防止虚假空转套利)
   enforce_mutex: true
-  # 求解日志输出
   verbose: false

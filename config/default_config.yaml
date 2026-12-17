@@ -1,0 +1,74 @@
+# 西班牙地面集中式光伏配储（Hibridación）MILP 默认配置（v1.0：OMIE 现货 + 弃光/超配回收）
+project:
+  name: "Spain_Utility_PV_BESS_Demo"
+  currency: "EUR"
+
+topology:
+  # 可选: "AC" (交流耦合) | "DC" (直流耦合)
+  mode: "AC"
+  # 并网点发电侧批复容量上限 P^{POI,gen} (MW)
+  poi_gen_limit_mw: 50.0
+  # DC 耦合时共用混合逆变器 AC 额定功率 P^{INV,max} (MW)
+  # AC 耦合时可忽略；DC 耦合若为 null 则默认等于 poi_gen_limit_mw
+  inverter_ac_limit_mw: 50.0
+  # DC 耦合下的逆变器效率（单向逆变/整流）与光伏侧 DC/DC 效率
+  inverter_eff: 0.985
+  inverter_rect_eff: 0.985
+  pv_dcdc_eff: 0.99
+
+charge_mode:
+  # 可选: "pv_only" (纯光伏充电) | "grid_allowed" (允许电网买电充电)
+  mode: "grid_allowed"
+  # 仅在 grid_allowed 且输入数据无 POI_Dem_Limit_MW 列时生效的常数买电上限 (MW)
+  poi_dem_limit_mw: 20.0
+
+bess:
+  # 储能额定功率 (MW): AC 耦合指 PCS 交流额定功率；DC 耦合指 DC/DC 电池侧额定功率
+  power_mw: 20.0
+  # 储能额定容量 E^{max} (MWh)
+  energy_mwh: 80.0
+  # SOC 运行边界 (p.u.)
+  soc_min: 0.10
+  soc_max: 0.90
+  soc_init: 0.50
+  # 期末 SOC 下限；设为 null 表示与 soc_init 相同（严格闭环）
+  soc_end_min: null
+  # 充放电效率 (p.u.)
+  # AC 耦合：交流侧单向充/放效率（含 PCS + 电池）
+  # DC 耦合：电池本体+DC/DC 单向充/放效率（逆变器损耗已由 topology.inverter_eff 单独计入）
+  eta_ch: 0.92
+  eta_dis: 0.92
+  # 西班牙强制一次调频预留比例 delta_FCR (默认 1.5%，可设为 0 做敏感性对比)
+  delta_fcr: 0.015
+  # 储能边际循环衰减成本 c_deg (EUR/MWh，按交流放电量计；0 表示不计衰减惩罚)
+  deg_cost_eur_mwh: 0.0
+  # 单日最大等效循环次数上限（null 表示不限制）
+  max_daily_cycles: 2.0
+  # 单日循环次数计算基准: "rated" (按 E_max) | "usable" (按 (soc_max - soc_min) * E_max)
+  cycle_basis: "rated"
+
+market:
+  # 西班牙发电价值税 IVPEE（默认 7%，仅对正电价上网收入征收，网充不抵扣）
+  ivpee_rate: 0.07
+  # OMIE / REE 市场交易与结算摩擦费 c_fee (EUR/MWh，买卖双边均计)
+  market_fee_eur_mwh: 0.03
+  # 发电侧接入费 Peaje de generación c_gen_toll (EUR/MWh，仅上网侧计；默认 0.5，可设为 0)
+  gen_access_toll_eur_mwh: 0.50
+  # 电网买电过网费与系统附加费 (EUR/MWh；西班牙表前储能存储回馈电量豁免，默认 0.0)
+  grid_charge_tariff_eur_mwh: 0.0
+  # 负电价上网行为：允许主动弃光 (p_curt >= 0)，模型自动在负电价时避开亏损上网
+  allow_economic_curtailment: true
+
+solver:
+  # 求解器: "highs" (推荐，需 highspy) | "cbc" (PuLP 内置兜底)
+  name: "highs"
+  # 求解模式: "monthly" (按月分段滚动+跨月 SOC 衔接，推荐用于全年 15min) | "full" (整段一次求解)
+  solve_mode: "monthly"
+  # 单次求解时间上限 (秒)
+  time_limit_sec: 180
+  # MILP 相对最优间隙 (如 0.001 = 0.1%)
+  mip_gap: 0.001
+  # 是否强制充放互斥与 POI 双向互斥 (强烈建议 true，负电价下防止虚假空转套利)
+  enforce_mutex: true
+  # 求解日志输出
+  verbose: false

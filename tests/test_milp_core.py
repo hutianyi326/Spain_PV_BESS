@@ -13,10 +13,10 @@ import pytest
 
 from scripts.generate_sample_data import generate_sample_csv
 from src.baseline import compute_baselines
-from src.data_loader import DataValidationError, load_config, load_timeseries
+from src.data_loader import DataValidationError, _infer_and_verify_dt, load_config, load_timeseries
 from src.input_check import validate_inputs
 from src.metrics import compute_metrics, compute_rolling_gap
-from src.milp_core import solve_dispatch
+from src.milp_core import parse_cbc_log, solve_dispatch
 from src.pricing import compute_ivpee_rates, resolve_bess_physics
 
 
@@ -359,9 +359,11 @@ def test_solver_timeout_unverified_cbc_and_near_zero_rolling_gap(tmp_path: Path,
     r_full = solve_dispatch(ds_z, cfg, solve_mode_override="full")
     gap = compute_rolling_gap(
         compute_metrics(ds_z, cfg, b_z, r_roll),
+        r_roll,
         compute_metrics(ds_z, cfg, b_z, r_full),
         r_full,
     )
+    assert gap["gap_valid"] is True
     assert gap["r2_gap_pct"] is None
     assert gap["delta_r_bess_gap_pct"] is None
 
@@ -386,3 +388,227 @@ def test_catral_phase1_config_smoke(tmp_path: Path):
     assert metrics["audit"]["all_passed"], metrics["audit"]
     assert metrics["summary"]["grid_to_bess_mwh"] == pytest.approx(0.0, abs=1e-6)
     assert metrics["summary"]["delta_r_bess_post_tax_eur"] >= 0.0
+
+
+# --- v1.1.1 Audit Counterexample Regression Tests ---
+
+
+def test_p0_dc_zero_inverter_limits_preserved(tmp_path: Path, base_cfg):
+    # Counterexample 1a: shared_inverter_rect_mw=0 must block grid charging -> 0 EUR
+    ts = pd.date_range("2026-04-01T00:00:00Z", periods=2, freq="1h")
+    df1 = pd.DataFrame(
+        {
+            "Timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "PV_DC_Avail_MW": [0.0, 0.0],
+            "DA_Price_EUR_MWh": [-50.0, 100.0],
+        }
+    )
+    p1 = tmp_path / "dc_zero_rect.csv"
+    df1.to_csv(p1, index=False)
+    ds1 = load_timeseries(p1)
+
+    cfg1 = copy.deepcopy(base_cfg)
+    cfg1["topology"]["mode"] = "DC"
+    cfg1["topology"]["shared_inverter_rect_mw"] = 0.0
+    cfg1["charge_mode"]["mode"] = "grid_allowed"
+    cfg1["solver"]["solve_mode"] = "full"
+
+    assert validate_inputs(ds1, cfg1).ok
+    b1 = compute_baselines(ds1, cfg1)
+    d1 = solve_dispatch(ds1, cfg1)
+    m1 = compute_metrics(ds1, cfg1, b1, d1)
+    assert m1["audit"]["all_passed"]
+    assert m1["summary"]["grid_to_bess_mwh"] == pytest.approx(0.0, abs=1e-6)
+    assert m1["summary"]["r2_hybrid_post_tax_eur"] == pytest.approx(0.0, abs=1e-6)
+
+    # Counterexample 1b: shared_inverter_export_mw=0 -> R1 and R2 both 0 EUR
+    df2 = pd.DataFrame(
+        {
+            "Timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "PV_DC_Avail_MW": [5.0, 0.0],
+            "DA_Price_EUR_MWh": [100.0, 5.0],
+        }
+    )
+    p2 = tmp_path / "dc_zero_exp.csv"
+    df2.to_csv(p2, index=False)
+    ds2 = load_timeseries(p2)
+
+    cfg2 = copy.deepcopy(base_cfg)
+    cfg2["topology"]["mode"] = "DC"
+    cfg2["topology"]["shared_inverter_export_mw"] = 0.0
+    cfg2["solver"]["solve_mode"] = "full"
+
+    b2 = compute_baselines(ds2, cfg2)
+    d2 = solve_dispatch(ds2, cfg2)
+    m2 = compute_metrics(ds2, cfg2, b2, d2)
+    assert m2["audit"]["all_passed"]
+    assert m2["summary"]["r1_no_bess_post_tax_eur"] == pytest.approx(0.0, abs=1e-6)
+    assert m2["summary"]["r2_hybrid_post_tax_eur"] == pytest.approx(0.0, abs=1e-6)
+
+    # Negative / non-finite limit rejected by validator
+    cfg_bad = copy.deepcopy(base_cfg)
+    cfg_bad["topology"]["shared_inverter_rect_mw"] = -1.0
+    assert not validate_inputs(ds1, cfg_bad).ok
+
+
+def test_p0_failed_audit_gates_rolling_gap_and_cli_nonzero_exit(tmp_path: Path, base_cfg):
+    import subprocess
+    import sys
+
+    ts = pd.date_range("2026-04-01T00:00:00Z", periods=2, freq="1h")
+    df = pd.DataFrame(
+        {
+            "Timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "PV_DC_Avail_MW": [0.0, 0.0],
+            "DA_Price_EUR_MWh": [-50.0, -50.0],
+        }
+    )
+    csv_path = tmp_path / "mutex_off.csv"
+    df.to_csv(csv_path, index=False)
+    ds = load_timeseries(csv_path)
+
+    cfg = copy.deepcopy(base_cfg)
+    cfg["topology"]["mode"] = "AC"
+    cfg["charge_mode"]["mode"] = "grid_allowed"
+    cfg["solver"]["enforce_mutex"] = False
+
+    b = compute_baselines(ds, cfg)
+    d_roll = solve_dispatch(ds, cfg, solve_mode_override="rolling_2d")
+    m_roll = compute_metrics(ds, cfg, b, d_roll)
+    d_full = solve_dispatch(ds, cfg, solve_mode_override="full")
+    m_full = compute_metrics(ds, cfg, b, d_full)
+
+    assert m_roll["audit"]["all_passed"] is False
+    assert m_full["audit"]["all_passed"] is False
+    gap = compute_rolling_gap(m_roll, d_roll, m_full, d_full)
+    assert gap["gap_valid"] is False
+    assert gap["r2_gap_eur"] is None
+    assert gap["r2_gap_pct"] is None
+    assert gap["delta_r_bess_gap_eur"] is None
+
+    # CLI must exit with non-zero code (2) when acceptance audit fails
+    import yaml
+
+    bad_cfg_path = tmp_path / "mutex_off.yaml"
+    with bad_cfg_path.open("w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg, f)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "run_spain_pv_bess.py"),
+            "--input",
+            str(csv_path),
+            "--config",
+            str(bad_cfg_path),
+            "--compare-full",
+            "--output-dir",
+            str(tmp_path / "out_fail"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 2
+
+
+def test_p1_cbc_native_log_parsing_and_no_config_echo(tmp_path: Path, base_cfg):
+    # 1) Exact optimal log -> actual_gap=0.0, verified=True
+    nat, gap, ok = parse_cbc_log(
+        "Result - Optimal solution found\nObjective value: 123.45\n",
+        has_binaries=True,
+        mip_gap_limit=0.0007321,
+    )
+    assert gap == 0.0 and ok is True and "Optimal solution found" in nat
+
+    # 2) Gap-stopped log -> real gap computed from bound & obj, NOT config echo
+    nat, gap, ok = parse_cbc_log(
+        "Result - Optimal solution found (within gap tolerance)\n"
+        "Objective value: 1000.0\nLower bound: 1000.5\n",
+        has_binaries=True,
+        mip_gap_limit=0.001,
+    )
+    assert gap == pytest.approx(0.0005, abs=1e-9) and ok is True
+
+    # 3) Stopped on time limit -> verified=False
+    nat, gap, ok = parse_cbc_log(
+        "Result - Stopped on time limit\nObjective value: 1000.0\nLower bound: 1010.0\n",
+        has_binaries=True,
+        mip_gap_limit=0.001,
+    )
+    assert ok is False and gap == pytest.approx(0.01, abs=1e-9)
+
+    # 4) Missing log -> gap=None, verified=False
+    nat, gap, ok = parse_cbc_log(None, has_binaries=True, mip_gap_limit=0.001)
+    assert gap is None and ok is False
+
+    # 5) Real CBC solve with unusual mip_gap=0.0007321 must report real gap (0.0), NOT 0.0007321
+    csv_path = generate_sample_csv(tmp_path / "cbc_2slot.csv", days=1, seed=5)
+    ds = load_timeseries(csv_path)
+    cfg = copy.deepcopy(base_cfg)
+    cfg["solver"]["name"] = "cbc"
+    cfg["solver"]["mip_gap"] = 0.0007321
+    cfg["solver"]["solve_mode"] = "full"
+    res = solve_dispatch(ds, cfg)
+    assert res.solver_name == "cbc"
+    assert res.configured_mip_gap == pytest.approx(0.0007321)
+    assert res.max_mip_gap == pytest.approx(0.0, abs=1e-9)
+    assert res.all_windows_verified_optimal is True
+
+
+def test_p1_independent_battery_port_audit_catches_tampered_cell_columns(sample_dataset, base_cfg):
+    cfg = copy.deepcopy(base_cfg)
+    cfg["solver"]["solve_mode"] = "full"
+    b = compute_baselines(sample_dataset, cfg)
+    d = solve_dispatch(sample_dataset, cfg)
+    m_clean = compute_metrics(sample_dataset, cfg, b, d)
+    assert m_clean["audit"]["all_passed"] is True
+
+    # Fault injection: zero out Cell_Charge_MW / Cell_Discharge_MW and freeze SOC while keeping y, m, d intact
+    d_tampered = copy.deepcopy(d)
+    d_tampered.timeseries["Cell_Charge_MW"] = 0.0
+    d_tampered.timeseries["Cell_Discharge_MW"] = 0.0
+    d_tampered.timeseries["SOC_MWh"] = d_tampered.timeseries["SOC_MWh"].iloc[-1]
+    m_tampered = compute_metrics(sample_dataset, cfg, b, d_tampered)
+    assert m_tampered["audit"]["all_passed"] is False
+    assert m_tampered["audit"]["checks"]["soc_recursion_ok"] is False
+    assert m_tampered["audit"]["checks"]["power_balance_ok"] is False
+
+
+def test_p1_legacy_pv_avail_blocked_unless_explicitly_confirmed(tmp_path: Path):
+    ts = pd.date_range("2026-04-01T00:00:00Z", periods=4, freq="1h")
+    df = pd.DataFrame(
+        {
+            "Timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "PV_Avail_MW": [0.0, 10.0, 20.0, 0.0],
+            "DA_Price_EUR_MWh": [30.0, 20.0, 40.0, 80.0],
+        }
+    )
+    p = tmp_path / "legacy_pv.csv"
+    df.to_csv(p, index=False)
+
+    with pytest.raises(DataValidationError, match="PV_Avail_MW"):
+        load_timeseries(p, confirm_legacy_pv_dc=False)
+
+    ds_ok = load_timeseries(p, confirm_legacy_pv_dc=True)
+    assert ds_ok.used_legacy_pv_alias is True
+    assert "PV_DC_Avail_MW" in ds_ok.df.columns
+
+
+def test_edge_step_days_exceeds_window_days_and_us_precision(tmp_path: Path, base_cfg):
+    csv_path = generate_sample_csv(tmp_path / "step_chk.csv", days=3, seed=3)
+    ds = load_timeseries(csv_path)
+
+    cfg = copy.deepcopy(base_cfg)
+    cfg["solver"]["window_days"] = 2
+    cfg["solver"]["step_days"] = 3
+    assert not validate_inputs(ds, cfg).ok
+    with pytest.raises(ValueError, match="step_days"):
+        solve_dispatch(ds, cfg)
+
+    # Microsecond-precision DatetimeIndex must infer 1.0 h, NOT 0.001 h
+    ts_us = pd.date_range("2026-04-01T00:00:00Z", periods=4, freq="1h").as_unit("us")
+    assert _infer_and_verify_dt(ts_us, None) == pytest.approx(1.0)
+
+    # Single-row invalid dt_override must be rejected
+    ts_one = pd.date_range("2026-04-01T00:00:00Z", periods=1, freq="1h")
+    with pytest.raises(DataValidationError, match="Unsupported timestep"):
+        _infer_and_verify_dt(ts_one, 0.5)

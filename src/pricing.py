@@ -136,6 +136,16 @@ def compute_market_prices(
     }
 
 
+def _resolve_nonneg_limit(val: Any, default_val: float, name: str) -> float:
+    """Return float(default_val) ONLY when val is None; explicit 0.0 is strictly preserved."""
+    if val is None:
+        return float(default_val)
+    out = float(val)
+    if not np.isfinite(out) or out < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {val!r}.")
+    return out
+
+
 def resolve_poi_limits(
     dataset: TimeSeriesDataset,
     cfg: Dict[str, Any],
@@ -146,7 +156,11 @@ def resolve_poi_limits(
     T = dataset.n_slots
     topo = cfg["topology"]
     topo_mode = str(topo["mode"]).upper()
-    poi_gen_permit = float(topo["poi_gen_limit_mw"] if override_poi_gen_mw is None else override_poi_gen_mw)
+    poi_gen_permit = _resolve_nonneg_limit(
+        topo["poi_gen_limit_mw"] if override_poi_gen_mw is None else override_poi_gen_mw,
+        0.0,
+        "topology.poi_gen_limit_mw",
+    )
 
     curt_flag = (
         df["Curtail_Grid_Flag"].to_numpy(dtype=int)
@@ -165,9 +179,10 @@ def resolve_poi_limits(
     if chg_mode == "pv_only":
         m_t = np.zeros(T, dtype=float)
     elif chg_mode == "grid_allowed":
-        dem_permit = max(0.0, float(chg_cfg.get("poi_dem_permit_mw", 0.0)))
-        dem_default = chg_cfg.get("poi_dem_default_mw")
-        dem_default_val = dem_permit if dem_default is None else max(0.0, float(dem_default))
+        dem_permit = _resolve_nonneg_limit(chg_cfg.get("poi_dem_permit_mw"), 0.0, "charge_mode.poi_dem_permit_mw")
+        dem_default_val = _resolve_nonneg_limit(
+            chg_cfg.get("poi_dem_default_mw"), dem_permit, "charge_mode.poi_dem_default_mw"
+        )
         l_dem = (
             np.clip(df["POI_Dem_Limit_MW"].to_numpy(dtype=float), 0.0, None)
             if dataset.has_poi_dem_col
@@ -180,11 +195,17 @@ def resolve_poi_limits(
     if topo_mode == "AC":
         g_bar = g_t
         m_bar = m_t
-        inv_exp = float(topo.get("pv_inverter_ac_limit_mw", poi_gen_permit))
+        inv_exp = _resolve_nonneg_limit(
+            topo.get("pv_inverter_ac_limit_mw"), poi_gen_permit, "topology.pv_inverter_ac_limit_mw"
+        )
         inv_rect = np.inf
     else:
-        inv_exp = float(topo.get("shared_inverter_export_mw") or poi_gen_permit)
-        inv_rect = float(topo.get("shared_inverter_rect_mw") or inv_exp)
+        inv_exp = _resolve_nonneg_limit(
+            topo.get("shared_inverter_export_mw"), poi_gen_permit, "topology.shared_inverter_export_mw"
+        )
+        inv_rect = _resolve_nonneg_limit(
+            topo.get("shared_inverter_rect_mw"), inv_exp, "topology.shared_inverter_rect_mw"
+        )
         g_bar = np.minimum(g_t, inv_exp)
         m_bar = np.minimum(m_t, inv_rect)
 

@@ -82,8 +82,31 @@ def validate_inputs(dataset: TimeSeriesDataset, cfg: Dict[str, Any]) -> CheckRep
         report.errors.append(f"topology.mode must be 'AC' or 'DC', got '{topo_mode}'.")
 
     poi_gen = float(topo.get("poi_gen_limit_mw", 0.0))
-    if poi_gen <= 0:
-        report.errors.append(f"topology.poi_gen_limit_mw must be > 0, got {poi_gen}.")
+    if not np.isfinite(poi_gen) or poi_gen <= 0:
+        report.errors.append(f"topology.poi_gen_limit_mw must be finite and > 0, got {poi_gen}.")
+
+    for lim_key in [
+        "pv_inverter_ac_limit_mw",
+        "shared_inverter_export_mw",
+        "shared_inverter_rect_mw",
+    ]:
+        raw_lim = topo.get(lim_key)
+        if raw_lim is not None:
+            try:
+                val_lim = float(raw_lim)
+            except (TypeError, ValueError):
+                report.errors.append(f"topology.{lim_key} must be numeric, got {raw_lim!r}.")
+            else:
+                if not np.isfinite(val_lim) or val_lim < 0.0:
+                    report.errors.append(f"topology.{lim_key} must be finite and >= 0, got {val_lim}.")
+
+    orig = cfg.get("original_plant") or {}
+    for orig_key in ["pv_inverter_ac_limit_mw", "poi_gen_limit_mw"]:
+        raw_orig = orig.get(orig_key)
+        if raw_orig is not None:
+            val_orig = float(raw_orig)
+            if not np.isfinite(val_orig) or val_orig < 0.0:
+                report.errors.append(f"original_plant.{orig_key} must be finite and >= 0, got {val_orig}.")
 
     for eff_key in [
         "pv_inverter_eff",
@@ -93,8 +116,8 @@ def validate_inputs(dataset: TimeSeriesDataset, cfg: Dict[str, Any]) -> CheckRep
         "bess_dcdc_dis_eff",
     ]:
         val = float(topo.get(eff_key, 1.0))
-        if not (0.0 < val <= 1.0):
-            report.errors.append(f"topology.{eff_key} must be in (0, 1], got {val}.")
+        if not np.isfinite(val) or not (0.0 < val <= 1.0):
+            report.errors.append(f"topology.{eff_key} must be finite and in (0, 1], got {val}.")
 
     if dataset.has_poi_gen_col:
         gen_lim = df["POI_Gen_Limit_MW"].to_numpy(dtype=float)
@@ -209,5 +232,25 @@ def validate_inputs(dataset: TimeSeriesDataset, cfg: Dict[str, Any]) -> CheckRep
     wt_pol = str(solver.get("window_terminal_policy", "free")).lower()
     if wt_pol not in {"free", "salvage_value", "target_soc"}:
         report.errors.append(f"Invalid solver.window_terminal_policy='{wt_pol}'.")
+
+    win_days = solver.get("window_days", 2)
+    step_days = solver.get("step_days", 1)
+    if isinstance(win_days, bool) or not isinstance(win_days, int) or win_days < 1:
+        report.errors.append(f"solver.window_days must be a positive integer, got {win_days!r}.")
+    if isinstance(step_days, bool) or not isinstance(step_days, int) or step_days < 1:
+        report.errors.append(f"solver.step_days must be a positive integer, got {step_days!r}.")
+    if (
+        isinstance(win_days, int)
+        and isinstance(step_days, int)
+        and not isinstance(win_days, bool)
+        and not isinstance(step_days, bool)
+        and step_days > win_days
+    ):
+        report.errors.append(f"solver.step_days ({step_days}) must be <= solver.window_days ({win_days}).")
+
+    if not bool(solver.get("enforce_mutex", True)):
+        report.warnings.append(
+            "solver.enforce_mutex is False; formal acceptance requires enforce_mutex=True."
+        )
 
     return report

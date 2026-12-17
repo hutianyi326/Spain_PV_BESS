@@ -39,6 +39,8 @@ def export_run_results(
     dispatch: DispatchResult,
     metrics: Dict[str, Any],
     rolling_gap: Optional[Dict[str, Any]] = None,
+    full_ref_audit: Optional[Dict[str, Any]] = None,
+    full_ref_window_logs: Optional[List[Any]] = None,
 ) -> Dict[str, str]:
     """Export single-scenario Excel workbook and JSON summary."""
     out_dir = Path(output_dir)
@@ -77,8 +79,21 @@ def export_run_results(
         if rolling_gap is not None:
             gap_df = pd.DataFrame([{"Metric": k, "Value": v} for k, v in rolling_gap.items()])
             gap_df.to_excel(writer, sheet_name="Rolling_vs_Full", index=False)
+        if full_ref_audit is not None:
+            full_audit_rows = [
+                {"Check": k, "Passed": v} for k, v in full_ref_audit["checks"].items()
+            ] + [
+                {"Check": k, "Passed": v}
+                for k, v in full_ref_audit.items()
+                if k not in {"checks"}
+            ]
+            pd.DataFrame(full_audit_rows).to_excel(writer, sheet_name="Full_Ref_Audit", index=False)
         _strip_tz_for_excel(merged_ts).to_excel(writer, sheet_name="Dispatch_Timeseries", index=False)
         win_log_df.to_excel(writer, sheet_name="Solver_Window_Log", index=False)
+        if full_ref_window_logs is not None:
+            pd.DataFrame([asdict(w) for w in full_ref_window_logs]).to_excel(
+                writer, sheet_name="Full_Ref_Window_Log", index=False
+            )
         cfg_df.to_excel(writer, sheet_name="Config_Parameters", index=False)
 
     payload = {
@@ -86,6 +101,8 @@ def export_run_results(
         "summary": metrics["summary"],
         "audit": metrics["audit"],
         "rolling_gap": rolling_gap,
+        "full_ref_audit": full_ref_audit,
+        "full_ref_window_logs": [asdict(w) for w in full_ref_window_logs] if full_ref_window_logs is not None else None,
         "r0_summary": baselines["r0"]["summary"],
         "r1_summary": baselines["r1"]["summary"],
         "window_logs": [asdict(w) for w in dispatch.window_logs],

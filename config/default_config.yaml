@@ -5,6 +5,8 @@ project:
   name: "Spain_Utility_PV_BESS_Demo"
   currency: "EUR"
   timezone: "Europe/Madrid"
+  # 仅当输入使用旧列 PV_Avail_MW 且已确认其为未削顶直流出力时设为 true
+  confirm_legacy_pv_dc: false
 
 # 改造前原站纯光伏参数（用于计算共同原站基线 R0）
 # 跨拓扑比选（AC vs DC）时，所有方案共享同一 R0

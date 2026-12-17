@@ -84,9 +84,13 @@ def deep_merge_config(base: Dict[str, Any], override: Optional[Dict[str, Any]]) 
     return result
 
 
-def _normalize_columns(df: pd.DataFrame) -> tuple[pd.DataFrame, bool]:
+def _normalize_columns(df: pd.DataFrame, confirm_legacy_pv_dc: bool = False) -> tuple[pd.DataFrame, bool]:
     rename_map: Dict[str, str] = {}
     used_legacy_pv = False
+    clean_cols = [str(c).strip() for c in df.columns]
+    has_explicit_dc = "PV_DC_Avail_MW" in clean_cols or any(
+        c.lower().replace(" ", "_") == "pv_dc_avail_mw" for c in clean_cols
+    )
     for col in df.columns:
         clean = str(col).strip()
         lower = clean.lower().replace(" ", "_")
@@ -95,8 +99,19 @@ def _normalize_columns(df: pd.DataFrame) -> tuple[pd.DataFrame, bool]:
         elif lower in COLUMN_ALIASES:
             target = COLUMN_ALIASES[lower]
             if lower == "pv_avail_mw":
-                used_legacy_pv = True
-            rename_map[col] = target
+                if not has_explicit_dc and not confirm_legacy_pv_dc:
+                    raise DataValidationError(
+                        "Input uses legacy column 'PV_Avail_MW' without explicit confirmation that it "
+                        "represents unclipped DC PV availability. Rename column to 'PV_DC_Avail_MW', "
+                        "or pass --confirm-legacy-pv-dc (or project.confirm_legacy_pv_dc: true) after verifying."
+                    )
+                if not has_explicit_dc:
+                    used_legacy_pv = True
+                    rename_map[col] = target
+                else:
+                    rename_map[col] = clean
+            else:
+                rename_map[col] = target
         else:
             rename_map[col] = clean
     return df.rename(columns=rename_map), used_legacy_pv
@@ -161,9 +176,14 @@ def _infer_and_verify_dt(ts_utc: pd.DatetimeIndex, dt_override: Optional[float])
     """Infer dt_hours from UTC intervals and verify strict monotonicity & continuity."""
     if len(ts_utc) < 2:
         dt = float(dt_override) if dt_override is not None else 0.25
-        return dt
+        if not np.isfinite(dt) or (not np.isclose(dt, 0.25) and not np.isclose(dt, 1.0)):
+            raise DataValidationError(
+                f"Unsupported timestep dt_hours={dt}. v1.1 supports 0.25 h (15-min) or 1.0 h (hourly)."
+            )
+        return 0.25 if np.isclose(dt, 0.25) else 1.0
 
-    diffs_sec = np.diff(ts_utc.asi8) / 1e9  # exact seconds in UTC
+    # Use total_seconds() so ns / us / ms / s DatetimeIndex precisions all work identically
+    diffs_sec = ts_utc.to_series().diff().iloc[1:].dt.total_seconds().to_numpy(dtype=float)
     if np.any(diffs_sec <= 0):
         bad_idx = np.flatnonzero(diffs_sec <= 0)
         rows = (bad_idx + 3).tolist()[:5]
@@ -175,7 +195,7 @@ def _infer_and_verify_dt(ts_utc: pd.DatetimeIndex, dt_override: Optional[float])
     dominant_sec = float(unique_diffs[np.argmax(counts)])
     dt = float(dt_override) if dt_override is not None else round(dominant_sec / 3600.0, 6)
 
-    if dt not in {0.25, 1.0} and not np.isclose(dt, 0.25) and not np.isclose(dt, 1.0):
+    if not np.isfinite(dt) or (not np.isclose(dt, 0.25) and not np.isclose(dt, 1.0)):
         raise DataValidationError(
             f"Unsupported timestep dt_hours={dt}. v1.1 supports 0.25 h (15-min) or 1.0 h (hourly)."
         )
@@ -212,6 +232,7 @@ def load_timeseries(
     dt_hours_override: Optional[float] = None,
     timezone: str = "Europe/Madrid",
     naive_tz: str = "UTC",
+    confirm_legacy_pv_dc: bool = False,
 ) -> TimeSeriesDataset:
     """Load CSV or Excel time-series file with strict UTC continuity and local trading-day axis."""
     path = Path(file_path)
@@ -226,7 +247,7 @@ def load_timeseries(
     else:
         raise DataValidationError(f"Unsupported file format '{suffix}'. Use .csv or .xlsx.")
 
-    df, used_legacy_pv = _normalize_columns(df)
+    df, used_legacy_pv = _normalize_columns(df, confirm_legacy_pv_dc=confirm_legacy_pv_dc)
 
     missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
     if missing:

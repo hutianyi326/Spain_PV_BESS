@@ -36,6 +36,11 @@ Examples:
     parser.add_argument("--sheet", type=str, default="0", help="Excel sheet name or 0-based index (default: 0)")
     parser.add_argument("--dt-hours", type=float, default=None, help="Override timestep hours (0.25 or 1.0)")
     parser.add_argument("--naive-tz", type=str, default="UTC", help="Timezone for naive timestamps (default: UTC)")
+    parser.add_argument(
+        "--confirm-legacy-pv-dc",
+        action="store_true",
+        help="Explicitly confirm legacy 'PV_Avail_MW' column is unclipped DC PV availability",
+    )
 
     # Scenario overrides
     parser.add_argument("--topology", type=str, choices=["AC", "DC"], default=None, help="Override topology.mode")
@@ -121,13 +126,18 @@ def _print_summary(label: str, summary: Dict[str, Any], rolling_gap: Optional[Di
         f"(dE={summary['delta_soc_mwh']:+.5f}) | Cycles: {summary['equiv_cycles']:.2f} ({summary['cycle_side']}/{summary['cycle_basis']})"
     )
     if rolling_gap is not None:
-        r2_pct = f"{rolling_gap['r2_gap_pct']:.2f}%" if rolling_gap["r2_gap_pct"] is not None else "N/A"
-        b_pct = f"{rolling_gap['delta_r_bess_gap_pct']:.2f}%" if rolling_gap["delta_r_bess_gap_pct"] is not None else "N/A"
-        print(
-            f"  Rolling vs Full Gap:    R2_gap={rolling_gap['r2_gap_eur']:+.2f} EUR ({r2_pct}) | "
-            f"BESS_gap={rolling_gap['delta_r_bess_gap_eur']:+.2f} EUR ({b_pct}) "
-            f"[ref_verified={rolling_gap['full_reference_verified']}]"
-        )
+        if rolling_gap["gap_valid"]:
+            r2_pct = f"{rolling_gap['r2_gap_pct']:.2f}%" if rolling_gap["r2_gap_pct"] is not None else "N/A"
+            b_pct = f"{rolling_gap['delta_r_bess_gap_pct']:.2f}%" if rolling_gap["delta_r_bess_gap_pct"] is not None else "N/A"
+            print(
+                f"  Rolling vs Full Gap:    R2_gap={rolling_gap['r2_gap_eur']:+.2f} EUR ({r2_pct}) | "
+                f"BESS_gap={rolling_gap['delta_r_bess_gap_eur']:+.2f} EUR ({b_pct}) "
+                f"[ref_verified={rolling_gap['full_reference_verified']}]"
+            )
+        else:
+            print(
+                f"  Rolling vs Full Gap:    N/A (invalid: {rolling_gap['gap_invalid_reason']})"
+            )
 
 
 def run_single(
@@ -136,7 +146,7 @@ def run_single(
     out_dir: Path,
     label: str,
     compare_full: bool = False,
-) -> Dict[str, Any]:
+) -> tuple[Dict[str, Any], bool]:
     report = validate_inputs(dataset, cfg)
     if not report.ok:
         print(report.format_text())
@@ -147,22 +157,43 @@ def run_single(
     metrics = compute_metrics(dataset, cfg, baselines, dispatch)
 
     rolling_gap: Optional[Dict[str, Any]] = None
+    full_ref_audit: Optional[Dict[str, Any]] = None
+    full_ref_logs = None
+    scenario_passed = bool(metrics["audit"]["all_passed"])
+
     if compare_full and dispatch.solve_mode != "full":
         full_dispatch = solve_dispatch(dataset, cfg, solve_mode_override="full")
         full_metrics = compute_metrics(dataset, cfg, baselines, full_dispatch)
-        rolling_gap = compute_rolling_gap(metrics, full_metrics, full_dispatch)
+        rolling_gap = compute_rolling_gap(metrics, dispatch, full_metrics, full_dispatch)
+        full_ref_audit = full_metrics["audit"]
+        full_ref_logs = full_dispatch.window_logs
+        scenario_passed = scenario_passed and bool(full_metrics["audit"]["all_passed"])
 
-    files = export_run_results(out_dir, label, cfg, baselines, dispatch, metrics, rolling_gap=rolling_gap)
+    files = export_run_results(
+        out_dir,
+        label,
+        cfg,
+        baselines,
+        dispatch,
+        metrics,
+        rolling_gap=rolling_gap,
+        full_ref_audit=full_ref_audit,
+        full_ref_window_logs=full_ref_logs,
+    )
     _print_summary(label, metrics["summary"], rolling_gap)
     print(f"  Saved: {files['excel']}")
+    if not scenario_passed:
+        print(f"  [FAIL] Scenario '{label}' did NOT pass acceptance audit!", file=sys.stderr)
 
     row = dict(metrics["summary"])
     if rolling_gap is not None:
+        row["rolling_gap_valid"] = rolling_gap["gap_valid"]
+        row["rolling_gap_invalid_reason"] = rolling_gap["gap_invalid_reason"]
         row["r2_gap_vs_full_eur"] = rolling_gap["r2_gap_eur"]
         row["r2_gap_vs_full_pct"] = rolling_gap["r2_gap_pct"]
         row["delta_r_bess_gap_vs_full_eur"] = rolling_gap["delta_r_bess_gap_eur"]
         row["delta_r_bess_gap_vs_full_pct"] = rolling_gap["delta_r_bess_gap_pct"]
-    return row
+    return row, scenario_passed
 
 
 def main() -> int:
@@ -173,12 +204,16 @@ def main() -> int:
         base_cfg = load_config(args.config)
         cfg = _apply_cli_overrides(base_cfg, args)
         tz = str(cfg.get("project", {}).get("timezone", "Europe/Madrid"))
+        confirm_legacy = bool(
+            args.confirm_legacy_pv_dc or cfg.get("project", {}).get("confirm_legacy_pv_dc", False)
+        )
         dataset = load_timeseries(
             args.input,
             sheet_name=sheet,
             dt_hours_override=args.dt_hours,
             timezone=tz,
             naive_tz=args.naive_tz,
+            confirm_legacy_pv_dc=confirm_legacy,
         )
     except (FileNotFoundError, DataValidationError, ValueError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
@@ -195,6 +230,7 @@ def main() -> int:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = Path(args.output_dir) if args.output_dir else Path("output") / f"{project_name}_{stamp}"
 
+    all_passed = True
     try:
         if args.matrix:
             summaries: List[Dict[str, Any]] = []
@@ -209,18 +245,21 @@ def main() -> int:
                 sc_cfg["topology"]["mode"] = topo_mode
                 sc_cfg["charge_mode"]["mode"] = chg_mode
                 label = f"{topo_mode}_{chg_mode}"
-                summaries.append(
-                    run_single(dataset, sc_cfg, out_dir, label, compare_full=args.compare_full)
-                )
+                row, passed = run_single(dataset, sc_cfg, out_dir, label, compare_full=args.compare_full)
+                summaries.append(row)
+                all_passed = all_passed and passed
             comp_file = export_matrix_comparison(out_dir, summaries)
             print(f"\n[OK] Matrix comparison saved to: {comp_file}")
         else:
             label = f"{cfg['topology']['mode']}_{cfg['charge_mode']['mode']}"
-            run_single(dataset, cfg, out_dir, label, compare_full=args.compare_full)
+            _, all_passed = run_single(dataset, cfg, out_dir, label, compare_full=args.compare_full)
     except (SolverError, DataValidationError, ValueError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
 
+    if not all_passed:
+        print("[ERROR] Acceptance audit failed for one or more scenarios (exiting with code 2).", file=sys.stderr)
+        return 2
     return 0
 
 

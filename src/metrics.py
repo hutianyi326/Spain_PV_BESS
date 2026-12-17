@@ -25,15 +25,38 @@ AUDIT_THRESHOLDS = {
 
 def compute_rolling_gap(
     rolling_metrics: Dict[str, Any],
+    rolling_dispatch: DispatchResult,
     full_metrics: Dict[str, Any],
     full_dispatch: DispatchResult,
 ) -> Dict[str, Any]:
-    """Compute §5.5 rolling foresight gap on both total revenue R2 and BESS increment Delta_R_BESS."""
+    """Compute §5.5 rolling foresight gap on both total revenue R2 and BESS increment Delta_R_BESS.
+
+    If either rolling or full reference fails acceptance audit, or rolling fell back to full,
+    gap fields are explicitly set to None with a clear reason.
+    """
     r_sum = rolling_metrics["summary"]
     f_sum = full_metrics["summary"]
-    ref_verified = bool(full_dispatch.all_windows_verified_optimal and full_metrics["audit"]["all_passed"])
+    rolling_verified = bool(
+        rolling_dispatch.all_windows_verified_optimal and rolling_metrics["audit"]["all_passed"]
+    )
+    full_verified = bool(
+        full_dispatch.all_windows_verified_optimal and full_metrics["audit"]["all_passed"]
+    )
 
-    def _gap(val_full: float, val_roll: float) -> tuple[float, Optional[float]]:
+    reasons = []
+    if not rolling_verified:
+        reasons.append("rolling_result_failed_audit")
+    if not full_verified:
+        reasons.append("full_reference_failed_audit")
+    if rolling_dispatch.used_full_fallback:
+        reasons.append("rolling_fell_back_to_full")
+
+    gap_valid = len(reasons) == 0
+    invalid_reason = "; ".join(reasons)
+
+    def _gap(val_full: float, val_roll: float) -> tuple[Optional[float], Optional[float]]:
+        if not gap_valid:
+            return None, None
         diff = float(val_full - val_roll)
         if abs(val_full) < 1e-6:
             return diff, None
@@ -43,9 +66,14 @@ def compute_rolling_gap(
     bess_diff, bess_pct = _gap(f_sum["delta_r_bess_post_tax_eur"], r_sum["delta_r_bess_post_tax_eur"])
 
     return {
-        "full_reference_verified": ref_verified,
+        "gap_valid": gap_valid,
+        "gap_invalid_reason": invalid_reason,
+        "rolling_verified": rolling_verified,
+        "full_reference_verified": full_verified,
+        "rolling_used_full_fallback": rolling_dispatch.used_full_fallback,
         "full_solver_status": full_dispatch.status,
         "full_max_mip_gap": full_dispatch.max_mip_gap,
+        "full_audit_passed": full_metrics["audit"]["all_passed"],
         "r2_full_post_tax_eur": f_sum["r2_hybrid_post_tax_eur"],
         "r2_rolling_post_tax_eur": r_sum["r2_hybrid_post_tax_eur"],
         "r2_gap_eur": r2_diff,
@@ -83,34 +111,82 @@ def _run_acceptance_audit(
     cell_dis = ts["Cell_Discharge_MW"].to_numpy(dtype=float)
     soc = ts["SOC_MWh"].to_numpy(dtype=float)
 
-    # 1. SOC recursion residual
+    # 1. Independent cell power reconstruction from external y, m, d & efficiency chain (P1 #4)
+    if topo_mode == "AC":
+        cell_ch_indep = phys.eta_ch_ac * (y + m)
+        cell_dis_indep = (1.0 / phys.eta_dis_ac) * d
+    else:
+        a_indep = y + phys.eta_rect * m
+        cell_ch_indep = phys.eta_batt_ch * phys.eta_dcdc_ch * a_indep
+        cell_dis_indep = (1.0 / phys.eta_out) * d
+
+    max_cell_power_res = float(
+        max(np.max(np.abs(cell_ch - cell_ch_indep)), np.max(np.abs(cell_dis - cell_dis_indep)))
+    )
+
+    # 2. SOC recursion residual (computed from independent cell power, NOT trusting output cell columns)
     e_prev = np.concatenate([[phys.soc_init_mwh], soc[:-1]])
-    soc_expected = e_prev + (cell_ch - cell_dis) * dt if phys.active else e_prev
+    soc_expected = e_prev + (cell_ch_indep - cell_dis_indep) * dt if phys.active else e_prev
     max_soc_res = float(np.max(np.abs(soc - soc_expected)))
 
-    # 2. Power balance residual (PV balance + POI export definition)
+    # 3. SOC bounds check
+    soc_tol = AUDIT_THRESHOLDS["max_soc_residual_mwh"]
+    soc_bounds_viol = int(
+        ((soc < phys.soc_min_mwh - soc_tol) | (soc > phys.soc_max_mwh + soc_tol)).sum()
+    )
+
+    # 4. Power balance residual (PV balance + POI export definition)
     if topo_mode == "AC":
-        a_t = np.minimum(
-            float(topo.get("pv_inverter_eff", 0.985)) * pv_dc,
-            float(topo.get("pv_inverter_ac_limit_mw", topo["poi_gen_limit_mw"])),
-        )
+        p_pv_inv = float(topo["poi_gen_limit_mw"]) if topo.get("pv_inverter_ac_limit_mw") is None else float(topo["pv_inverter_ac_limit_mw"])
+        a_t = np.minimum(float(topo.get("pv_inverter_eff", 0.985)) * pv_dc, p_pv_inv)
         pv_res = np.abs(x + y + c - a_t)
     else:
         pv_res = np.abs(z + y + c - pv_dc)
         x_res = np.abs(x - phys.eta_inv * z)
         pv_res = np.maximum(pv_res, x_res)
     poi_res = np.abs(s - (x + d))
-    max_power_res = float(max(np.max(pv_res), np.max(poi_res)))
+    max_power_res = float(max(np.max(pv_res), np.max(poi_res), max_cell_power_res))
 
-    # 3. Mutex & POI limit checks with unified tolerance
+    # 5. Battery port rated limits & local daily cycle limits
     tol = AUDIT_THRESHOLDS["power_mutex_tol_mw"]
-    simul_bess = int(((cell_ch > tol) & (cell_dis > tol)).sum())
+    if not phys.active:
+        bess_port_viol = int(((y > tol) | (m > tol) | (d > tol)).sum())
+    elif topo_mode == "AC":
+        bess_port_viol = int(
+            (((y + m) > phys.p_ch_limit_mw + tol) | (d > phys.p_dis_limit_mw + tol)).sum()
+        )
+    else:
+        if phys.power_basis == "bus_dc":
+            p_bus_ch_max = phys.p_ch_limit_mw
+            p_dis_ac_max = phys.p_dis_limit_mw * phys.eta_inv
+        elif phys.power_basis == "battery_dc":
+            p_bus_ch_max = phys.p_ch_limit_mw / phys.eta_dcdc_ch
+            p_dis_ac_max = phys.p_dis_limit_mw * phys.eta_dcdc_dis * phys.eta_inv
+        else:  # pcs_ac
+            p_bus_ch_max = phys.p_ch_limit_mw * phys.eta_rect
+            p_dis_ac_max = phys.p_dis_limit_mw
+        a_indep = y + phys.eta_rect * m
+        bess_port_viol = int(((a_indep > p_bus_ch_max + tol) | (d > p_dis_ac_max + tol)).sum())
+
+    daily_cycle_viol_days = 0
+    max_daily_cycles = cfg["bess"].get("max_daily_cycles")
+    if max_daily_cycles is not None and phys.active and phys.cycle_ref_mwh > 1e-9:
+        daily_lim = float(max_daily_cycles) * phys.cycle_ref_mwh
+        local_dates = dataset.ts_local.date
+        thru = cell_dis_indep * dt if phys.cycle_side == "cell_dc" else d * dt
+        for d_val in pd.unique(local_dates):
+            if float(np.sum(thru[local_dates == d_val])) > daily_lim + soc_tol:
+                daily_cycle_viol_days += 1
+
+    # 6. Mutex & POI limit checks with unified tolerance (using independent cell power!)
+    mutex_enforced_ok = bool(cfg.get("solver", {}).get("enforce_mutex", True))
+    simul_bess = int(((cell_ch_indep > tol) & (cell_dis_indep > tol)).sum())
     simul_poi = int(((s > tol) & (m > tol)).sum())
     poi_exp_viol = int((s > poi["g_bar"] + tol).sum())
     poi_imp_viol = int((m > poi["m_bar"] + tol).sum())
     poi_viol = poi_exp_viol + poi_imp_viol
 
-    # 4. Closed-loop terminal SOC check
+    # 7. Closed-loop terminal SOC check
     soc_diff_abs = float(abs(soc[-1] - phys.soc_end_target_mwh)) if phys.active else 0.0
     if phys.active and phys.soc_end_mode == "equal":
         closed_loop_ok = soc_diff_abs <= AUDIT_THRESHOLDS["max_closed_loop_soc_diff_mwh"]
@@ -119,21 +195,27 @@ def _run_acceptance_audit(
     else:
         closed_loop_ok = True
 
-    # 5. Revenue reconciliation diff (dispatch recomputed vs report summary)
+    # 8. Revenue reconciliation diff (dispatch recomputed vs report summary)
     rev_diff = float(abs(dispatch.recomputed_net_rev_eur - recomputed_report_rev_eur))
 
-    # 6. MIP gap & solver verification
+    # 9. MIP gap & solver verification
     max_gap = dispatch.max_mip_gap
     mip_gap_ok = bool(
         dispatch.all_windows_verified_optimal
+        and dispatch.slot_coverage_exact
         and (max_gap is not None)
         and (max_gap <= AUDIT_THRESHOLDS["max_mip_gap"] + 1e-9)
     )
 
     checks = {
         "solver_verified_and_mip_gap_ok": mip_gap_ok,
+        "slot_coverage_exact_ok": dispatch.slot_coverage_exact,
+        "mutex_enforced_ok": mutex_enforced_ok,
         "soc_recursion_ok": max_soc_res <= AUDIT_THRESHOLDS["max_soc_residual_mwh"],
+        "soc_bounds_ok": soc_bounds_viol == 0,
         "power_balance_ok": max_power_res <= AUDIT_THRESHOLDS["max_power_balance_residual_mw"],
+        "bess_port_limits_ok": bess_port_viol == 0,
+        "daily_cycle_limits_ok": daily_cycle_viol_days == 0,
         "bess_mutex_ok": simul_bess == 0,
         "poi_mutex_ok": simul_poi == 0,
         "poi_limits_ok": poi_viol == 0,
@@ -144,9 +226,14 @@ def _run_acceptance_audit(
     return {
         "all_passed": all(checks.values()),
         "checks": checks,
+        "configured_mip_gap": dispatch.configured_mip_gap,
         "max_mip_gap": max_gap,
         "max_soc_residual_mwh": max_soc_res,
+        "soc_bounds_violation_slots": soc_bounds_viol,
+        "max_cell_power_residual_mw": max_cell_power_res,
         "max_power_balance_residual_mw": max_power_res,
+        "bess_port_violation_slots": bess_port_viol,
+        "daily_cycle_violation_days": daily_cycle_viol_days,
         "simul_bess_slots": simul_bess,
         "simul_poi_slots": simul_poi,
         "poi_violation_slots": poi_viol,
@@ -343,6 +430,7 @@ def compute_metrics(
         "blocks_solved": dispatch.blocks_solved,
         "lookback_events": dispatch.lookback_events,
         "used_full_fallback": dispatch.used_full_fallback,
+        "configured_mip_gap": dispatch.configured_mip_gap,
         "max_mip_gap": dispatch.max_mip_gap,
         "solve_time_sec": round(dispatch.solve_time_sec, 3),
         "acceptance_audit_passed": audit["all_passed"],

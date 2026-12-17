@@ -1,15 +1,18 @@
-"""Core MILP optimization engine for Spain Utility-Scale PV + BESS (v1.1).
+"""Core MILP optimization engine for Spain Utility-Scale PV + BESS (v1.1.1).
 
 Implements:
 - Unified DC unclipped PV source D_t for both AC and DC coupled topologies
 - Port-aware BESS energy_basis & power_basis, single efficiency accounting per stage
-- Europe/Madrid local trading-day 2-day rolling horizon (window_days=2, step_days=1) + full mode
-- Terminal SOC closure (default e_0 = e_T = SOC_min * E_rated) + lookback/fallback on infeasibility
-- Strict solver verification (status, sol_status, native HiGHS status, real MIP gap)
+- Europe/Madrid local trading-day rolling horizon (window_days=2, step_days=1) + full mode
+- Terminal SOC closure (default e_0 = e_T = SOC_min * E_rated) + lookback/fallback with active/superseded audit logs
+- Strict solver verification for HiGHS (native status + mip_gap) and CBC (parsed native log; unverified if unavailable)
 """
 
 from __future__ import annotations
 
+import os
+import re
+import tempfile
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -21,6 +24,7 @@ import pulp
 from src.data_loader import TimeSeriesDataset
 from src.pricing import (
     ResolvedBessPhysics,
+    _resolve_nonneg_limit,
     compute_market_prices,
     resolve_bess_physics,
     resolve_poi_limits,
@@ -33,7 +37,7 @@ class SolverError(RuntimeError):
 
 @dataclass
 class WindowLog:
-    """Per-window solver audit record."""
+    """Per-window solver audit record with lookback/superseded tracking."""
 
     window_idx: int
     backend: str
@@ -49,8 +53,11 @@ class WindowLog:
     status: str
     sol_status: str
     native_status: str
+    configured_mip_gap: float
     actual_mip_gap: Optional[float]
     verified_optimal: bool
+    active_in_final: bool
+    superseded_by_window: Optional[int]
     solve_time_sec: float
     note: str = ""
 
@@ -67,6 +74,7 @@ class DispatchResult:
     actual_solve_mode: str
     status: str
     all_windows_verified_optimal: bool
+    configured_mip_gap: float
     max_mip_gap: Optional[float]
     solve_time_sec: float
     recomputed_net_rev_eur: float
@@ -74,10 +82,71 @@ class DispatchResult:
     blocks_solved: int
     lookback_events: int
     used_full_fallback: bool
+    slot_coverage_exact: bool
     window_logs: List[WindowLog] = field(default_factory=list)
 
 
-def _build_solver(solver_cfg: Dict[str, Any]) -> tuple[pulp.LpSolver, str, str]:
+_NUM_RE = r"([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
+
+
+def parse_cbc_log(
+    log_text: Optional[str],
+    has_binaries: bool,
+    mip_gap_limit: float,
+) -> tuple[str, Optional[float], bool]:
+    """Parse CBC native log for termination status, real relative MIP gap, and optimality proof.
+
+    Returns (native_status, actual_mip_gap, verified_optimal).
+    If log is unavailable or lacks verifiable bound/termination proof, returns (..., None, False).
+    """
+    if not log_text or not log_text.strip():
+        return "cbc:log_unavailable", (0.0 if not has_binaries else None), False
+
+    res_match = re.search(r"Result\s*-\s*(.+)", log_text)
+    if not res_match:
+        return "cbc:result_not_found", (0.0 if not has_binaries else None), False
+
+    result_line = res_match.group(1).strip()
+    native_status = f"cbc:{result_line}"
+
+    obj_match = re.search(rf"Objective value:\s*{_NUM_RE}", log_text)
+    bnd_match = re.search(rf"(?:Lower|Upper) bound:\s*{_NUM_RE}", log_text)
+    obj_val = float(obj_match.group(1)) if obj_match else None
+    bnd_val = float(bnd_match.group(1)) if bnd_match else None
+
+    if not has_binaries:
+        if "optimal solution found" in result_line.lower():
+            return native_status, 0.0, True
+        return native_status, None, False
+
+    lower_res = result_line.lower()
+    if "stopped" in lower_res or "infeasible" in lower_res or "unbounded" in lower_res:
+        gap = (
+            abs(bnd_val - obj_val) / max(abs(obj_val), 1e-10)
+            if (obj_val is not None and bnd_val is not None)
+            else None
+        )
+        return native_status, gap, False
+
+    if "optimal solution found" in lower_res:
+        if "within gap tolerance" in lower_res:
+            if obj_val is not None and bnd_val is not None:
+                gap = abs(bnd_val - obj_val) / max(abs(obj_val), 1e-10)
+                return native_status, gap, bool(gap <= mip_gap_limit + 1e-9)
+            return native_status, None, False
+        # Exact optimal proven by CBC
+        if obj_val is not None and bnd_val is not None:
+            gap = abs(bnd_val - obj_val) / max(abs(obj_val), 1e-10)
+            return native_status, gap, bool(gap <= mip_gap_limit + 1e-9)
+        return native_status, 0.0, True
+
+    return native_status, None, False
+
+
+def _build_solver(
+    solver_cfg: Dict[str, Any],
+    cbc_log_path: Optional[str] = None,
+) -> tuple[pulp.LpSolver, str, str]:
     """Return (solver_instance, actual_backend_name, fallback_reason)."""
     requested = str(solver_cfg.get("name", "highs")).lower()
     time_limit = int(solver_cfg.get("time_limit_sec", 180))
@@ -101,6 +170,8 @@ def _build_solver(solver_cfg: Dict[str, Any]) -> tuple[pulp.LpSolver, str, str]:
     kwargs = {"msg": verbose, "timeLimit": time_limit}
     if mip_gap > 0:
         kwargs["gapRel"] = mip_gap
+    if cbc_log_path:
+        kwargs["logPath"] = cbc_log_path
     return pulp.PULP_CBC_CMD(**kwargs), "cbc", fallback_reason
 
 
@@ -109,16 +180,19 @@ def _extract_solver_diagnostics(
     backend: str,
     has_binaries: bool,
     mip_gap_limit: float,
+    cbc_log_text: Optional[str] = None,
 ) -> tuple[str, str, str, Optional[float], bool]:
     """Inspect PuLP status, sol_status, native termination status, and actual MIP gap."""
     status_str = pulp.LpStatus.get(prob.status, str(prob.status))
     sol_status_str = pulp.LpSolution.get(prob.sol_status, str(prob.sol_status))
-    native_status = status_str
-    actual_gap: Optional[float] = 0.0 if not has_binaries else None
-    verified_optimal = False
+    is_pulp_opt = (prob.status == pulp.LpStatusOptimal) and (
+        prob.sol_status == pulp.LpSolutionOptimal
+    )
 
     if backend == "highs" and getattr(prob, "solverModel", None) is not None:
         h = prob.solverModel
+        native_status = status_str
+        actual_gap: Optional[float] = 0.0 if not has_binaries else None
         try:
             native_status = str(h.getModelStatus())
         except Exception:
@@ -134,24 +208,16 @@ def _extract_solver_diagnostics(
             pass
 
         is_native_opt = "kOptimal" in native_status
-        is_pulp_opt = (prob.status == pulp.LpStatusOptimal) and (
-            prob.sol_status == pulp.LpSolutionOptimal
-        )
         gap_ok = (actual_gap is not None) and (actual_gap <= mip_gap_limit + 1e-9)
         verified_optimal = bool(is_native_opt and is_pulp_opt and gap_ok)
-    else:
-        # CBC or mock solver: require both LpStatusOptimal and LpSolutionOptimal
-        is_pulp_opt = (prob.status == pulp.LpStatusOptimal) and (
-            prob.sol_status == pulp.LpSolutionOptimal
-        )
-        if is_pulp_opt:
-            # CBC does not expose mip_gap on solverModel; when LpSolutionOptimal is returned
-            # with gapRel configured, we record configured mip_gap_limit as upper bound if binaries exist
-            actual_gap = 0.0 if not has_binaries else float(mip_gap_limit)
-            verified_optimal = True
-        native_status = f"{backend}:{status_str}/{sol_status_str}"
+        return status_str, sol_status_str, native_status, actual_gap, verified_optimal
 
-    return status_str, sol_status_str, native_status, actual_gap, verified_optimal
+    if backend == "cbc":
+        native_status, actual_gap, cbc_ok = parse_cbc_log(cbc_log_text, has_binaries, mip_gap_limit)
+        verified_optimal = bool(is_pulp_opt and cbc_ok)
+        return status_str, sol_status_str, native_status, actual_gap, verified_optimal
+
+    return status_str, sol_status_str, f"{backend}:{status_str}", None, False
 
 
 def _solve_pulp_problem(prob: pulp.LpProblem, solver: pulp.LpSolver) -> None:
@@ -172,8 +238,7 @@ def _solve_window(
     phys: ResolvedBessPhysics,
     soc_init_mwh: float,
     is_final_window: bool,
-    solver: pulp.LpSolver,
-    backend: str,
+    solver_cfg: Dict[str, Any],
 ) -> Dict[str, Any]:
     """Build and solve one contiguous MILP window."""
     t_start = time.perf_counter()
@@ -185,7 +250,6 @@ def _solve_window(
     c_deg = float(cfg["bess"].get("deg_cost_eur_mwh", 0.0))
     max_daily_cycles = cfg["bess"].get("max_daily_cycles")
 
-    solver_cfg = cfg.get("solver", {})
     enforce_mutex = bool(solver_cfg.get("enforce_mutex", True))
     mip_gap_limit = float(solver_cfg.get("mip_gap", 0.001))
     wt_policy = str(solver_cfg.get("window_terminal_policy", "free")).lower()
@@ -197,7 +261,6 @@ def _solve_window(
 
     prob = pulp.LpProblem("Spain_Utility_PV_BESS_v1_1", pulp.LpMaximize)
 
-    # Cell-level SOC variable e_t in [SOC_min * E, SOC_max * E]
     e_var = [
         pulp.LpVariable(f"e_{t}", lowBound=phys.soc_min_mwh, upBound=phys.soc_max_mwh)
         for t in range(T)
@@ -208,8 +271,12 @@ def _solve_window(
 
     if topo_mode == "AC":
         eta_pv_inv = float(topo.get("pv_inverter_eff", 0.985))
-        p_pv_inv = float(topo.get("pv_inverter_ac_limit_mw", topo["poi_gen_limit_mw"]))
-        pv_ac_avail = np.minimum(eta_pv_inv * pv_dc, p_pv_inv)  # A_t
+        p_pv_inv = _resolve_nonneg_limit(
+            topo.get("pv_inverter_ac_limit_mw"),
+            float(topo["poi_gen_limit_mw"]),
+            "topology.pv_inverter_ac_limit_mw",
+        )
+        pv_ac_avail = np.minimum(eta_pv_inv * pv_dc, p_pv_inv)
 
         x_var = [
             pulp.LpVariable(f"x_{t}", lowBound=0.0, upBound=float(min(pv_ac_avail[t], g_bar[t])))
@@ -264,12 +331,10 @@ def _solve_window(
             C_t = phys.eta_ch_ac * ch_ac_t
             B_t = (1.0 / phys.eta_dis_ac) * d_var[t]
 
-            # PV AC balance: x + y + c == A_t
             prob += x_var[t] + y_var[t] + c_var[t] == float(pv_ac_avail[t]), f"pv_bal_{t}"
             if not allow_econ_curt:
                 prob += x_var[t] + y_var[t] >= float(h_max_export[t]), f"no_econ_curt_{t}"
 
-            # BESS power & mutex
             if phys.active:
                 if u_var is not None:
                     prob += ch_ac_t <= phys.p_ch_limit_mw * u_var[t], f"ch_cap_{t}"
@@ -278,7 +343,6 @@ def _solve_window(
                     prob += ch_ac_t <= phys.p_ch_limit_mw, f"ch_cap_{t}"
                     prob += d_var[t] <= phys.p_dis_limit_mw, f"dis_cap_{t}"
 
-            # POI export/import & mutex
             if v_var[t] is not None:
                 prob += s_t <= float(g_bar[t]) * v_var[t], f"poi_exp_{t}"
                 prob += m_var[t] <= float(m_bar[t]) * (1 - v_var[t]), f"poi_imp_{t}"
@@ -287,7 +351,6 @@ def _solve_window(
                 if m_bar[t] <= 1e-9:
                     prob += m_var[t] == 0.0, f"poi_imp_zero_{t}"
 
-            # SOC dynamics
             e_prev = soc_init_mwh if t == 0 else e_var[t - 1]
             if phys.active:
                 prob += e_var[t] == e_prev + (C_t - B_t) * dt, f"soc_{t}"
@@ -310,7 +373,6 @@ def _solve_window(
         eta_b_ch = phys.eta_batt_ch
         eta_b_dis = phys.eta_batt_dis
 
-        # Determine effective DC bus charge limit & AC discharge limit by power_basis (§3.1)
         if phys.power_basis == "bus_dc":
             p_bus_ch_max = phys.p_ch_limit_mw
             p_dis_ac_max = phys.p_dis_limit_mw * eta_i
@@ -370,22 +432,20 @@ def _solve_window(
         if u_var is not None or any(v is not None for v in v_var):
             has_binaries = True
 
-        inv_dis_factor = 1.0 / (eta_i * eta_dc_dis * eta_b_dis)  # 1 / eta_out
+        inv_dis_factor = 1.0 / (eta_i * eta_dc_dis * eta_b_dis)
         ch_cell_factor = eta_b_ch * eta_dc_ch
 
         for t in range(T):
             x_t = eta_i * z_var[t]
             s_t = x_t + d_var[t]
-            a_t = y_var[t] + eta_r * m_var[t]  # DC bus power into battery branch
+            a_t = y_var[t] + eta_r * m_var[t]
             C_t = ch_cell_factor * a_t
             B_t = inv_dis_factor * d_var[t]
 
-            # PV DC balance: z + y + c == D_t
             prob += z_var[t] + y_var[t] + c_var[t] == float(pv_dc[t]), f"pv_bal_{t}"
             if not allow_econ_curt:
                 prob += x_t + eta_i * y_var[t] >= float(h_max_export[t]), f"no_econ_curt_{t}"
 
-            # BESS power & mutex
             if phys.active:
                 if u_var is not None:
                     prob += a_t <= p_bus_ch_max * u_var[t], f"ch_cap_{t}"
@@ -394,7 +454,6 @@ def _solve_window(
                     prob += a_t <= p_bus_ch_max, f"ch_cap_{t}"
                     prob += d_var[t] <= p_dis_ac_max, f"dis_cap_{t}"
 
-            # Shared inverter + POI export/import & mutex
             if v_var[t] is not None:
                 prob += s_t <= float(g_bar[t]) * v_var[t], f"poi_exp_{t}"
                 prob += m_var[t] <= float(m_bar[t]) * (1 - v_var[t]), f"poi_imp_{t}"
@@ -403,7 +462,6 @@ def _solve_window(
                 if m_bar[t] <= 1e-9:
                     prob += m_var[t] == 0.0, f"poi_imp_zero_{t}"
 
-            # SOC dynamics
             e_prev = soc_init_mwh if t == 0 else e_var[t - 1]
             if phys.active:
                 prob += e_var[t] == e_prev + (C_t - B_t) * dt, f"soc_{t}"
@@ -420,14 +478,12 @@ def _solve_window(
     else:
         raise ValueError(f"Unsupported topology mode: {topo_mode}")
 
-    # Terminal SOC constraints
     if phys.active:
         if is_final_window:
             if phys.soc_end_mode == "equal":
                 prob += e_var[T - 1] == phys.soc_end_target_mwh, "soc_terminal_eq"
             elif phys.soc_end_mode == "min":
                 prob += e_var[T - 1] >= phys.soc_end_target_mwh, "soc_terminal_min"
-            # "free": no extra constraint beyond [soc_min_mwh, soc_max_mwh]
         else:
             if wt_policy == "salvage_value" and abs(salvage_val) > 1e-12:
                 obj_terms.append(salvage_val * e_var[T - 1])
@@ -435,7 +491,6 @@ def _solve_window(
                 tgt = phys.soc_init_mwh if wt_target_soc is None else float(wt_target_soc) * phys.e_rated_mwh
                 prob += e_var[T - 1] == tgt, "window_target_soc"
 
-    # Optional daily equivalent cycle limit grouped by Europe/Madrid local date (§3.3)
     if max_daily_cycles is not None and phys.active:
         n_cyc = float(max_daily_cycles)
         daily_lim_mwh = n_cyc * phys.cycle_ref_mwh
@@ -455,11 +510,30 @@ def _solve_window(
 
     prob += pulp.lpSum(obj_terms), "Window_Net_Market_Revenue"
 
-    _solve_pulp_problem(prob, solver)
-    elapsed = time.perf_counter() - t_start
+    # Prepare solver (attach temporary logPath when using CBC so real MIP gap is parsed)
+    cbc_log_file: Optional[str] = None
+    cbc_log_text: Optional[str] = None
+    try:
+        # First probe which backend will be used
+        _, probe_backend, _ = _build_solver(solver_cfg)
+        if probe_backend == "cbc":
+            fd, cbc_log_file = tempfile.mkstemp(prefix="solbess_cbc_", suffix=".log")
+            os.close(fd)
+        solver, backend, fallback_reason = _build_solver(solver_cfg, cbc_log_path=cbc_log_file)
+        _solve_pulp_problem(prob, solver)
+        if backend == "cbc" and cbc_log_file and os.path.exists(cbc_log_file):
+            with open(cbc_log_file, "r", encoding="utf-8", errors="replace") as lf:
+                cbc_log_text = lf.read()
+    finally:
+        if cbc_log_file and os.path.exists(cbc_log_file):
+            try:
+                os.remove(cbc_log_file)
+            except OSError:
+                pass
 
+    elapsed = time.perf_counter() - t_start
     status_str, sol_status_str, native_status, actual_gap, verified_opt = (
-        _extract_solver_diagnostics(prob, backend, has_binaries, mip_gap_limit)
+        _extract_solver_diagnostics(prob, backend, has_binaries, mip_gap_limit, cbc_log_text=cbc_log_text)
     )
 
     if status_str in {"Infeasible", "Unbounded", "Undefined"} or prob.sol_status in {
@@ -469,6 +543,8 @@ def _solve_window(
     }:
         return {
             "feasible": False,
+            "backend": backend,
+            "fallback_reason": fallback_reason,
             "status": status_str,
             "sol_status": sol_status_str,
             "native_status": native_status,
@@ -504,6 +580,8 @@ def _solve_window(
 
     return {
         "feasible": True,
+        "backend": backend,
+        "fallback_reason": fallback_reason,
         "status": status_str,
         "sol_status": sol_status_str,
         "native_status": native_status,
@@ -529,10 +607,12 @@ def _compute_h_max_export(dataset: TimeSeriesDataset, cfg: Dict[str, Any], poi: 
     topo = cfg["topology"]
     topo_mode = str(topo["mode"]).upper()
     if topo_mode == "AC":
-        a_t = np.minimum(
-            float(topo.get("pv_inverter_eff", 0.985)) * pv_dc,
-            float(topo.get("pv_inverter_ac_limit_mw", topo["poi_gen_limit_mw"])),
+        p_pv_inv = _resolve_nonneg_limit(
+            topo.get("pv_inverter_ac_limit_mw"),
+            float(topo["poi_gen_limit_mw"]),
+            "topology.pv_inverter_ac_limit_mw",
         )
+        a_t = np.minimum(float(topo.get("pv_inverter_eff", 0.985)) * pv_dc, p_pv_inv)
         return np.minimum(a_t, poi["g_bar"])
     eta_i = float(topo.get("shared_inverter_eff", 0.985))
     return np.minimum(eta_i * pv_dc, poi["g_bar"])
@@ -558,12 +638,20 @@ def solve_dispatch(
 
     solver_cfg = cfg.get("solver", {})
     requested_solver = str(solver_cfg.get("name", "highs")).lower()
-    solver, backend, fallback_reason = _build_solver(solver_cfg)
+    configured_mip_gap = float(solver_cfg.get("mip_gap", 0.001))
     solve_mode = str(solve_mode_override or solver_cfg.get("solve_mode", "rolling_2d")).lower()
-    window_days = max(1, int(solver_cfg.get("window_days", 2)))
-    step_days = max(1, int(solver_cfg.get("step_days", 1)))
 
-    # Group slot indices by Europe/Madrid local trading day (§5.1, §5.2)
+    raw_win = solver_cfg.get("window_days", 2)
+    raw_step = solver_cfg.get("step_days", 1)
+    if isinstance(raw_win, bool) or not isinstance(raw_win, int) or raw_win < 1:
+        raise ValueError(f"solver.window_days must be a positive integer, got {raw_win!r}.")
+    if isinstance(raw_step, bool) or not isinstance(raw_step, int) or raw_step < 1:
+        raise ValueError(f"solver.step_days must be a positive integer, got {raw_step!r}.")
+    if raw_step > raw_win:
+        raise ValueError(f"solver.step_days ({raw_step}) must be <= solver.window_days ({raw_win}).")
+    window_days = raw_win
+    step_days = raw_step
+
     local_dates = dataset.ts_local.date
     unique_dates = list(pd.unique(local_dates))
     day_bounds: List[tuple[int, int]] = []
@@ -589,6 +677,13 @@ def solve_dispatch(
     lookback_events = 0
     used_full_fallback = False
 
+    def _mark_superseded(replace_start: int, replace_end: int, by_idx: int) -> None:
+        for w in window_logs:
+            if w.active_in_final and w.n_commit_slots > 0:
+                if w.commit_start_idx < replace_end and w.commit_end_idx > replace_start:
+                    w.active_in_final = False
+                    w.superseded_by_window = by_idx
+
     def _slice_pricing(s: int, e: int) -> Dict[str, np.ndarray]:
         return {
             "da_price": pricing["da_price"][s:e],
@@ -613,27 +708,32 @@ def solve_dispatch(
             phys=phys,
             soc_init_mwh=phys.soc_init_mwh,
             is_final_window=True,
-            solver=solver,
-            backend=backend,
+            solver_cfg=solver_cfg,
         )
+        new_idx = len(window_logs)
+        if res["feasible"]:
+            _mark_superseded(0, T, new_idx)
         window_logs.append(
             WindowLog(
-                window_idx=len(window_logs),
-                backend=backend,
-                fallback_reason=fallback_reason,
+                window_idx=new_idx,
+                backend=res["backend"],
+                fallback_reason=res["fallback_reason"],
                 start_idx=0,
                 end_idx=T,
                 commit_start_idx=0,
-                commit_end_idx=T,
+                commit_end_idx=T if res["feasible"] else 0,
                 n_window_slots=T,
-                n_commit_slots=T,
+                n_commit_slots=T if res["feasible"] else 0,
                 start_local=str(dataset.ts_local[0]),
                 end_local=str(dataset.ts_local[-1]),
                 status=res["status"],
                 sol_status=res["sol_status"],
                 native_status=res["native_status"],
+                configured_mip_gap=configured_mip_gap,
                 actual_mip_gap=res["actual_mip_gap"],
                 verified_optimal=res["verified_optimal"],
+                active_in_final=bool(res["feasible"]),
+                superseded_by_window=None,
                 solve_time_sec=res["solve_time_sec"],
                 note=note,
             )
@@ -652,7 +752,6 @@ def solve_dispatch(
         actual_solve_mode = "rolling_2d"
         n_days_local = len(day_bounds)
         d_ptr = 0
-        # Track start-of-day SOC for every local day to allow backward lookback replacement
         day_start_soc: Dict[int, float] = {0: phys.soc_init_mwh}
 
         while d_ptr < n_days_local:
@@ -681,8 +780,7 @@ def solve_dispatch(
                 phys=phys,
                 soc_init_mwh=cur_soc,
                 is_final_window=is_final,
-                solver=solver,
-                backend=backend,
+                solver_cfg=solver_cfg,
             )
 
             if res["feasible"]:
@@ -694,11 +792,18 @@ def solve_dispatch(
                         end_slot_d = day_bounds[d_commit][1] - 1
                         day_start_soc[d_commit + 1] = float(out_arrays["soc_mwh"][end_slot_d])
 
+                note = ""
+                if is_final:
+                    note = (
+                        "final_window_joint_commit_all_remaining_days"
+                        if (commit_end_day - d_ptr) > step_days
+                        else "final_window"
+                    )
                 window_logs.append(
                     WindowLog(
                         window_idx=len(window_logs),
-                        backend=backend,
-                        fallback_reason=fallback_reason,
+                        backend=res["backend"],
+                        fallback_reason=res["fallback_reason"],
                         start_idx=win_start,
                         end_idx=win_end,
                         commit_start_idx=win_start,
@@ -710,20 +815,22 @@ def solve_dispatch(
                         status=res["status"],
                         sol_status=res["sol_status"],
                         native_status=res["native_status"],
+                        configured_mip_gap=configured_mip_gap,
                         actual_mip_gap=res["actual_mip_gap"],
                         verified_optimal=res["verified_optimal"],
+                        active_in_final=True,
+                        superseded_by_window=None,
                         solve_time_sec=res["solve_time_sec"],
-                        note="final_window" if is_final else "",
+                        note=note,
                     )
                 )
                 d_ptr = commit_end_day
             else:
-                # Backward lookback expansion (§5.4)
                 window_logs.append(
                     WindowLog(
                         window_idx=len(window_logs),
-                        backend=backend,
-                        fallback_reason=fallback_reason,
+                        backend=res["backend"],
+                        fallback_reason=res["fallback_reason"],
                         start_idx=win_start,
                         end_idx=win_end,
                         commit_start_idx=win_start,
@@ -735,8 +842,11 @@ def solve_dispatch(
                         status=res["status"],
                         sol_status=res["sol_status"],
                         native_status=res["native_status"],
+                        configured_mip_gap=configured_mip_gap,
                         actual_mip_gap=res["actual_mip_gap"],
                         verified_optimal=False,
+                        active_in_final=False,
+                        superseded_by_window=None,
                         solve_time_sec=res["solve_time_sec"],
                         note="infeasible_trigger_lookback",
                     )
@@ -760,11 +870,12 @@ def solve_dispatch(
                         phys=phys,
                         soc_init_mwh=lb_soc,
                         is_final_window=is_final,
-                        solver=solver,
-                        backend=backend,
+                        solver_cfg=solver_cfg,
                     )
+                    new_idx = len(window_logs)
                     if lb_res["feasible"]:
                         keep_n = commit_end - lb_start
+                        _mark_superseded(lb_start, commit_end, new_idx)
                         for k in keys:
                             out_arrays[k][lb_start:commit_end] = lb_res[k][:keep_n]
                         for d_commit in range(lb_day, commit_end_day):
@@ -772,11 +883,15 @@ def solve_dispatch(
                                 end_slot_d = day_bounds[d_commit][1] - 1
                                 day_start_soc[d_commit + 1] = float(out_arrays["soc_mwh"][end_slot_d])
                         lookback_events += 1
+                        covered_full = (lb_start == 0) and (commit_end == T)
+                        if covered_full:
+                            used_full_fallback = True
+                            actual_solve_mode = "full_fallback_from_rolling_2d"
                         window_logs.append(
                             WindowLog(
-                                window_idx=len(window_logs),
-                                backend=backend,
-                                fallback_reason=fallback_reason,
+                                window_idx=new_idx,
+                                backend=lb_res["backend"],
+                                fallback_reason=lb_res["fallback_reason"],
                                 start_idx=lb_start,
                                 end_idx=win_end,
                                 commit_start_idx=lb_start,
@@ -788,21 +903,54 @@ def solve_dispatch(
                                 status=lb_res["status"],
                                 sol_status=lb_res["sol_status"],
                                 native_status=lb_res["native_status"],
+                                configured_mip_gap=configured_mip_gap,
                                 actual_mip_gap=lb_res["actual_mip_gap"],
                                 verified_optimal=lb_res["verified_optimal"],
+                                active_in_final=True,
+                                superseded_by_window=None,
                                 solve_time_sec=lb_res["solve_time_sec"],
-                                note=f"lookback_replaced_days_{lb_day}_to_{commit_end_day - 1}",
+                                note=(
+                                    f"lookback_covered_full_horizon_days_{lb_day}_to_{commit_end_day - 1}"
+                                    if covered_full
+                                    else f"lookback_replaced_days_{lb_day}_to_{commit_end_day - 1}"
+                                ),
                             )
                         )
                         d_ptr = commit_end_day
                         recovered = True
                         break
+                    else:
+                        # Record every failed lookback expansion attempt
+                        window_logs.append(
+                            WindowLog(
+                                window_idx=new_idx,
+                                backend=lb_res["backend"],
+                                fallback_reason=lb_res["fallback_reason"],
+                                start_idx=lb_start,
+                                end_idx=win_end,
+                                commit_start_idx=lb_start,
+                                commit_end_idx=lb_start,
+                                n_window_slots=win_end - lb_start,
+                                n_commit_slots=0,
+                                start_local=str(dataset.ts_local[lb_start]),
+                                end_local=str(dataset.ts_local[win_end - 1]),
+                                status=lb_res["status"],
+                                sol_status=lb_res["sol_status"],
+                                native_status=lb_res["native_status"],
+                                configured_mip_gap=configured_mip_gap,
+                                actual_mip_gap=lb_res["actual_mip_gap"],
+                                verified_optimal=False,
+                                active_in_final=False,
+                                superseded_by_window=None,
+                                solve_time_sec=lb_res["solve_time_sec"],
+                                note=f"lookback_infeasible_from_day_{lb_day}",
+                            )
+                        )
                     if lb_day == 0:
                         break
                     back_step *= 2
 
                 if not recovered:
-                    # Full-horizon fallback
                     used_full_fallback = True
                     actual_solve_mode = "full_fallback_from_rolling_2d"
                     _run_full(note="full_fallback_after_rolling_infeasible")
@@ -810,7 +958,13 @@ def solve_dispatch(
     else:
         raise ValueError(f"Unsupported solve_mode: {solve_mode}. Use 'rolling_2d' or 'full'.")
 
-    # Recompute slot-by-slot revenues from committed dispatch only (never summing overlapping window objectives!)
+    # Verify exact single-coverage of all [0, T) slots across active_in_final windows
+    coverage = np.zeros(T, dtype=int)
+    active_logs = [w for w in window_logs if w.active_in_final and w.n_commit_slots > 0]
+    for w in active_logs:
+        coverage[w.commit_start_idx : w.commit_end_idx] += 1
+    slot_coverage_exact = bool(np.all(coverage == 1))
+
     c_deg = float(cfg["bess"].get("deg_cost_eur_mwh", 0.0))
     s_arr = out_arrays["poi_export_ac_mw"]
     m_arr = out_arrays["grid_to_bess_ac_mw"]
@@ -855,28 +1009,31 @@ def solve_dispatch(
         }
     )
 
-    committed_logs = [w for w in window_logs if w.n_commit_slots > 0]
-    all_verified = bool(committed_logs) and all(w.verified_optimal for w in committed_logs)
-    gaps = [w.actual_mip_gap for w in committed_logs if w.actual_mip_gap is not None]
-    max_gap = max(gaps) if gaps else None
+    all_verified = bool(active_logs) and slot_coverage_exact and all(w.verified_optimal for w in active_logs)
+    gaps = [w.actual_mip_gap for w in active_logs]
+    max_gap = max(gaps) if (gaps and all(g is not None for g in gaps)) else None
+    backend_used = active_logs[-1].backend if active_logs else requested_solver
+    fb_reason = active_logs[-1].fallback_reason if active_logs else ""
 
     overall_status = "Optimal_Verified" if all_verified else "Unverified_Or_Suboptimal"
 
     return DispatchResult(
         timeseries=ts_out,
-        solver_name=backend,
+        solver_name=backend_used,
         requested_solver=requested_solver,
-        solver_fallback_reason=fallback_reason,
+        solver_fallback_reason=fb_reason,
         solve_mode=solve_mode,
         actual_solve_mode=actual_solve_mode,
         status=overall_status,
         all_windows_verified_optimal=all_verified,
+        configured_mip_gap=configured_mip_gap,
         max_mip_gap=max_gap,
         solve_time_sec=time.perf_counter() - t0,
         recomputed_net_rev_eur=float(np.sum(slot_post_tax)),
         recomputed_pre_tax_rev_eur=float(np.sum(slot_pre_tax)),
-        blocks_solved=len(committed_logs),
+        blocks_solved=len(active_logs),
         lookback_events=lookback_events,
         used_full_fallback=used_full_fallback,
+        slot_coverage_exact=slot_coverage_exact,
         window_logs=window_logs,
     )

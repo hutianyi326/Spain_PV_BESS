@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from src.data_loader import TimeSeriesDataset
-from src.pricing import compute_market_prices, resolve_poi_limits
+from src.pricing import _resolve_nonneg_limit, compute_market_prices, resolve_poi_limits
 
 
 def _eval_no_bess_plant(
@@ -113,8 +113,13 @@ def compute_baselines(dataset: TimeSeriesDataset, cfg: Dict[str, Any]) -> Dict[s
 
     # R0: original plant (always AC PV plant before hybridization retrofit)
     orig = cfg.get("original_plant") or {}
-    orig_poi = float(orig.get("poi_gen_limit_mw", poi_gen_target))
-    orig_inv_ac = float(orig.get("pv_inverter_ac_limit_mw", topo.get("pv_inverter_ac_limit_mw", orig_poi)))
+    orig_poi = _resolve_nonneg_limit(orig.get("poi_gen_limit_mw"), poi_gen_target, "original_plant.poi_gen_limit_mw")
+    default_pv_inv = _resolve_nonneg_limit(
+        topo.get("pv_inverter_ac_limit_mw"), orig_poi, "topology.pv_inverter_ac_limit_mw"
+    )
+    orig_inv_ac = _resolve_nonneg_limit(
+        orig.get("pv_inverter_ac_limit_mw"), default_pv_inv, "original_plant.pv_inverter_ac_limit_mw"
+    )
     orig_inv_eff = float(orig.get("pv_inverter_eff", topo.get("pv_inverter_eff", 0.985)))
 
     r0 = _eval_no_bess_plant(
@@ -128,10 +133,14 @@ def compute_baselines(dataset: TimeSeriesDataset, cfg: Dict[str, Any]) -> Dict[s
 
     # R1: target topology without BESS
     if topo_mode == "AC":
-        r1_inv_ac = float(topo.get("pv_inverter_ac_limit_mw", poi_gen_target))
+        r1_inv_ac = _resolve_nonneg_limit(
+            topo.get("pv_inverter_ac_limit_mw"), poi_gen_target, "topology.pv_inverter_ac_limit_mw"
+        )
         r1_eta_p = float(topo.get("pv_inverter_eff", 0.985))
     elif topo_mode == "DC":
-        r1_inv_ac = float(topo.get("shared_inverter_export_mw") or poi_gen_target)
+        r1_inv_ac = _resolve_nonneg_limit(
+            topo.get("shared_inverter_export_mw"), poi_gen_target, "topology.shared_inverter_export_mw"
+        )
         r1_eta_p = float(topo.get("shared_inverter_eff", 0.985))
     else:
         raise ValueError(f"Unsupported topology mode: {topo_mode}")

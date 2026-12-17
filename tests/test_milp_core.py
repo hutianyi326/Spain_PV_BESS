@@ -612,3 +612,124 @@ def test_edge_step_days_exceeds_window_days_and_us_precision(tmp_path: Path, bas
     ts_one = pd.date_range("2026-04-01T00:00:00Z", periods=1, freq="1h")
     with pytest.raises(DataValidationError, match="Unsupported timestep"):
         _infer_and_verify_dt(ts_one, 0.5)
+
+
+# --- v1.1.2 Re-Review Counterexample Regression Tests ---
+
+
+def test_rereview_1_original_plant_eff_validation(tmp_path: Path, base_cfg):
+    ts = pd.date_range("2026-04-01T00:00:00Z", periods=2, freq="1h")
+    df = pd.DataFrame(
+        {
+            "Timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "PV_DC_Avail_MW": [5.0, 0.0],
+            "DA_Price_EUR_MWh": [100.0, 5.0],
+        }
+    )
+    p = tmp_path / "orig_eff.csv"
+    df.to_csv(p, index=False)
+    ds = load_timeseries(p)
+
+    for bad_eff in [1.5, 0.0, -0.5, float("nan"), float("inf")]:
+        cfg = copy.deepcopy(base_cfg)
+        cfg["original_plant"]["pv_inverter_eff"] = bad_eff
+        assert not validate_inputs(ds, cfg).ok
+        with pytest.raises(ValueError, match="pv_inverter_eff"):
+            compute_baselines(ds, cfg)
+
+
+def test_rereview_2_nan_inf_injection_caught_by_audit(tmp_path: Path, base_cfg):
+    ts = pd.date_range("2026-04-01T00:00:00Z", periods=2, freq="1h")
+    df = pd.DataFrame(
+        {
+            "Timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "PV_DC_Avail_MW": [0.0, 0.0],
+            "DA_Price_EUR_MWh": [-50.0, 100.0],
+        }
+    )
+    p = tmp_path / "nan_inj.csv"
+    df.to_csv(p, index=False)
+    ds = load_timeseries(p)
+
+    cfg = copy.deepcopy(base_cfg)
+    cfg["charge_mode"]["mode"] = "grid_allowed"
+    cfg["solver"]["solve_mode"] = "full"
+    b = compute_baselines(ds, cfg)
+    d = solve_dispatch(ds, cfg)
+    assert compute_metrics(ds, cfg, b, d)["audit"]["all_passed"] is True
+
+    for col in ["Cell_Discharge_MW", "Cell_Charge_MW", "POI_Export_AC_MW", "SOC_MWh"]:
+        for bad_val in [float("nan"), float("inf"), float("-inf")]:
+            d_bad = copy.deepcopy(d)
+            d_bad.timeseries.loc[0, col] = bad_val
+            m_bad = compute_metrics(ds, cfg, b, d_bad)
+            assert m_bad["audit"]["all_passed"] is False
+            assert m_bad["audit"]["checks"]["all_series_finite_ok"] is False
+            assert any(col in s and "slot=0" in s for s in m_bad["audit"]["nonfinite_details"])
+
+
+def test_rereview_3_cbc_pure_lp_zero_bess_passes(tmp_path: Path, base_cfg):
+    ts = pd.date_range("2026-04-01T00:00:00Z", periods=2, freq="1h")
+    df = pd.DataFrame(
+        {
+            "Timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "PV_DC_Avail_MW": [5.0, 0.0],
+            "DA_Price_EUR_MWh": [100.0, 5.0],
+        }
+    )
+    p = tmp_path / "cbc_lp.csv"
+    df.to_csv(p, index=False)
+    ds = load_timeseries(p)
+
+    cfg = copy.deepcopy(base_cfg)
+    cfg["solver"]["name"] = "cbc"
+    cfg["solver"]["solve_mode"] = "full"
+    cfg["bess"]["energy_mwh"] = 0.0
+    cfg["bess"]["power_mw"] = 0.0
+
+    b = compute_baselines(ds, cfg)
+    d = solve_dispatch(ds, cfg)
+    m = compute_metrics(ds, cfg, b, d)
+    assert d.solver_name == "cbc"
+    assert d.all_windows_verified_optimal is True
+    assert m["audit"]["all_passed"] is True
+    assert m["summary"]["r2_hybrid_post_tax_eur"] == pytest.approx(
+        m["summary"]["r1_no_bess_post_tax_eur"], abs=1e-5
+    )
+
+
+def test_rereview_4_multiday_step_partial_lookback_preserves_coverage(tmp_path: Path, base_cfg):
+    # Exact re-review counterexample: 96h from 2026-04-01 Madrid, no PV, grid_allowed,
+    # price=-50 at hour 47 (last hour of day 2), 0 elsewhere, Curtail_Grid_Flag=1 on hours 48..95,
+    # window_days=2, step_days=2 -> partial lookback [24, 96) must retain prefix [0, 24)!
+    start_utc = pd.Timestamp("2026-04-01 00:00:00", tz="Europe/Madrid").tz_convert("UTC")
+    ts = pd.date_range(start_utc, periods=96, freq="1h")
+    prices = [0.0] * 96
+    prices[47] = -50.0
+    curt_flag = [0] * 48 + [1] * 48
+
+    df = pd.DataFrame(
+        {
+            "Timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "PV_DC_Avail_MW": [0.0] * 96,
+            "DA_Price_EUR_MWh": prices,
+            "Curtail_Grid_Flag": curt_flag,
+        }
+    )
+    p = tmp_path / "step2_lookback.csv"
+    df.to_csv(p, index=False)
+    ds = load_timeseries(p)
+
+    cfg = copy.deepcopy(base_cfg)
+    cfg["charge_mode"]["mode"] = "grid_allowed"
+    cfg["solver"]["solve_mode"] = "rolling_2d"
+    cfg["solver"]["window_days"] = 2
+    cfg["solver"]["step_days"] = 2
+
+    b = compute_baselines(ds, cfg)
+    d = solve_dispatch(ds, cfg)
+    m = compute_metrics(ds, cfg, b, d)
+    assert d.slot_coverage_exact is True
+    assert m["audit"]["all_passed"] is True, m["audit"]
+    assert d.lookback_events >= 1
+    assert any("retained_prefix" in w.note for w in d.window_logs if w.active_in_final)

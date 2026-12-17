@@ -100,11 +100,22 @@ def parse_cbc_log(
     If log is unavailable or lacks verifiable bound/termination proof, returns (..., None, False).
     """
     if not log_text or not log_text.strip():
-        return "cbc:log_unavailable", (0.0 if not has_binaries else None), False
+        return "cbc:log_unavailable", None, False
 
     res_match = re.search(r"Result\s*-\s*(.+)", log_text)
     if not res_match:
-        return "cbc:result_not_found", (0.0 if not has_binaries else None), False
+        # Pure LP (no integer variables) in CBC outputs "Optimal - objective value ..." / "Optimal objective ..."
+        if not has_binaries:
+            lower_all = log_text.lower()
+            if any(bad in lower_all for bad in ("infeasible", "unbounded", "stopped")):
+                return "cbc:lp_non_optimal", None, False
+            lp_opt = re.search(
+                rf"(?:Optimal\s*-\s*objective value|Optimal objective)\s+{_NUM_RE}",
+                log_text,
+            )
+            if lp_opt:
+                return "cbc:lp_optimal", 0.0, True
+        return "cbc:result_not_found", None, False
 
     result_line = res_match.group(1).strip()
     native_status = f"cbc:{result_line}"
@@ -678,11 +689,66 @@ def solve_dispatch(
     used_full_fallback = False
 
     def _mark_superseded(replace_start: int, replace_end: int, by_idx: int) -> None:
+        retained: List[WindowLog] = []
         for w in window_logs:
             if w.active_in_final and w.n_commit_slots > 0:
                 if w.commit_start_idx < replace_end and w.commit_end_idx > replace_start:
                     w.active_in_final = False
                     w.superseded_by_window = by_idx
+                    # Preserve uncovered prefix/suffix intervals when multi-day step_days is partially replaced
+                    if w.commit_start_idx < replace_start:
+                        retained.append(
+                            WindowLog(
+                                window_idx=len(window_logs) + len(retained) + 1,
+                                backend=w.backend,
+                                fallback_reason=w.fallback_reason,
+                                start_idx=w.start_idx,
+                                end_idx=w.end_idx,
+                                commit_start_idx=w.commit_start_idx,
+                                commit_end_idx=replace_start,
+                                n_window_slots=w.n_window_slots,
+                                n_commit_slots=replace_start - w.commit_start_idx,
+                                start_local=str(dataset.ts_local[w.commit_start_idx]),
+                                end_local=str(dataset.ts_local[replace_start - 1]),
+                                status=w.status,
+                                sol_status=w.sol_status,
+                                native_status=w.native_status,
+                                configured_mip_gap=w.configured_mip_gap,
+                                actual_mip_gap=w.actual_mip_gap,
+                                verified_optimal=w.verified_optimal,
+                                active_in_final=True,
+                                superseded_by_window=None,
+                                solve_time_sec=0.0,
+                                note=f"retained_prefix_of_window_{w.window_idx}_after_lookback_{by_idx}",
+                            )
+                        )
+                    if w.commit_end_idx > replace_end:
+                        retained.append(
+                            WindowLog(
+                                window_idx=len(window_logs) + len(retained) + 1,
+                                backend=w.backend,
+                                fallback_reason=w.fallback_reason,
+                                start_idx=w.start_idx,
+                                end_idx=w.end_idx,
+                                commit_start_idx=replace_end,
+                                commit_end_idx=w.commit_end_idx,
+                                n_window_slots=w.n_window_slots,
+                                n_commit_slots=w.commit_end_idx - replace_end,
+                                start_local=str(dataset.ts_local[replace_end]),
+                                end_local=str(dataset.ts_local[w.commit_end_idx - 1]),
+                                status=w.status,
+                                sol_status=w.sol_status,
+                                native_status=w.native_status,
+                                configured_mip_gap=w.configured_mip_gap,
+                                actual_mip_gap=w.actual_mip_gap,
+                                verified_optimal=w.verified_optimal,
+                                active_in_final=True,
+                                superseded_by_window=None,
+                                solve_time_sec=0.0,
+                                note=f"retained_suffix_of_window_{w.window_idx}_after_lookback_{by_idx}",
+                            )
+                        )
+        window_logs.extend(retained)
 
     def _slice_pricing(s: int, e: int) -> Dict[str, np.ndarray]:
         return {

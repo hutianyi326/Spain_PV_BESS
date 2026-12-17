@@ -104,9 +104,24 @@ def validate_inputs(dataset: TimeSeriesDataset, cfg: Dict[str, Any]) -> CheckRep
     for orig_key in ["pv_inverter_ac_limit_mw", "poi_gen_limit_mw"]:
         raw_orig = orig.get(orig_key)
         if raw_orig is not None:
-            val_orig = float(raw_orig)
-            if not np.isfinite(val_orig) or val_orig < 0.0:
-                report.errors.append(f"original_plant.{orig_key} must be finite and >= 0, got {val_orig}.")
+            try:
+                val_orig = float(raw_orig)
+            except (TypeError, ValueError):
+                report.errors.append(f"original_plant.{orig_key} must be numeric, got {raw_orig!r}.")
+            else:
+                if not np.isfinite(val_orig) or val_orig < 0.0:
+                    report.errors.append(f"original_plant.{orig_key} must be finite and >= 0, got {val_orig}.")
+    raw_orig_eff = orig.get("pv_inverter_eff")
+    if raw_orig_eff is not None:
+        try:
+            val_orig_eff = float(raw_orig_eff)
+        except (TypeError, ValueError):
+            report.errors.append(f"original_plant.pv_inverter_eff must be numeric, got {raw_orig_eff!r}.")
+        else:
+            if not np.isfinite(val_orig_eff) or not (0.0 < val_orig_eff <= 1.0):
+                report.errors.append(
+                    f"original_plant.pv_inverter_eff must be finite and in (0, 1], got {val_orig_eff}."
+                )
 
     for eff_key in [
         "pv_inverter_eff",

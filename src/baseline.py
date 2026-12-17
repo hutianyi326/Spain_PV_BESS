@@ -105,6 +105,13 @@ def _eval_no_bess_plant(
     return {"summary": summary, "timeseries": ts_df}
 
 
+def _resolve_eff(val: Any, default_val: float, name: str) -> float:
+    out = float(default_val if val is None else val)
+    if not np.isfinite(out) or not (0.0 < out <= 1.0):
+        raise ValueError(f"{name} must be finite and in (0, 1], got {val!r}.")
+    return out
+
+
 def compute_baselines(dataset: TimeSeriesDataset, cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Compute both R0 (original pre-retrofit plant) and R1 (target topology without BESS)."""
     topo = cfg["topology"]
@@ -120,7 +127,8 @@ def compute_baselines(dataset: TimeSeriesDataset, cfg: Dict[str, Any]) -> Dict[s
     orig_inv_ac = _resolve_nonneg_limit(
         orig.get("pv_inverter_ac_limit_mw"), default_pv_inv, "original_plant.pv_inverter_ac_limit_mw"
     )
-    orig_inv_eff = float(orig.get("pv_inverter_eff", topo.get("pv_inverter_eff", 0.985)))
+    default_pv_eff = _resolve_eff(topo.get("pv_inverter_eff"), 0.985, "topology.pv_inverter_eff")
+    orig_inv_eff = _resolve_eff(orig.get("pv_inverter_eff"), default_pv_eff, "original_plant.pv_inverter_eff")
 
     r0 = _eval_no_bess_plant(
         dataset=dataset,
@@ -136,12 +144,12 @@ def compute_baselines(dataset: TimeSeriesDataset, cfg: Dict[str, Any]) -> Dict[s
         r1_inv_ac = _resolve_nonneg_limit(
             topo.get("pv_inverter_ac_limit_mw"), poi_gen_target, "topology.pv_inverter_ac_limit_mw"
         )
-        r1_eta_p = float(topo.get("pv_inverter_eff", 0.985))
+        r1_eta_p = default_pv_eff
     elif topo_mode == "DC":
         r1_inv_ac = _resolve_nonneg_limit(
             topo.get("shared_inverter_export_mw"), poi_gen_target, "topology.shared_inverter_export_mw"
         )
-        r1_eta_p = float(topo.get("shared_inverter_eff", 0.985))
+        r1_eta_p = _resolve_eff(topo.get("shared_inverter_eff"), 0.985, "topology.shared_inverter_eff")
     else:
         raise ValueError(f"Unsupported topology mode: {topo_mode}")
 

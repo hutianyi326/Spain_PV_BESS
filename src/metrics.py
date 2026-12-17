@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -90,6 +90,8 @@ def _run_acceptance_audit(
     cfg: Dict[str, Any],
     dispatch: DispatchResult,
     recomputed_report_rev_eur: float,
+    revenue_totals: Dict[str, float],
+    monthly_df: pd.DataFrame,
 ) -> Dict[str, Any]:
     """Independent §8 physical & solver verification over the stitched committed dispatch."""
     ts = dispatch.timeseries
@@ -98,6 +100,33 @@ def _run_acceptance_audit(
     poi = resolve_poi_limits(dataset, cfg)
     topo = cfg["topology"]
     topo_mode = phys.topology_mode
+
+    # 0. Strict finite-value check across all critical dispatch/revenue series BEFORE any max/sum/compare
+    critical_cols = [
+        "PV_DC_Avail_MW",
+        "DA_Price_EUR_MWh",
+        "PV_to_Grid_AC_MW",
+        "PV_to_Inv_DC_MW",
+        "PV_to_BESS_MW",
+        "PV_Curtail_Bus_MW",
+        "Grid_to_BESS_AC_MW",
+        "BESS_Discharge_AC_MW",
+        "POI_Export_AC_MW",
+        "Cell_Charge_MW",
+        "Cell_Discharge_MW",
+        "SOC_MWh",
+        "Slot_Pre_Tax_Rev_EUR",
+        "Slot_IVPEE_Tax_EUR",
+        "Slot_Post_Tax_Rev_EUR",
+    ]
+    nonfinite_details: List[str] = []
+    for col in critical_cols:
+        arr = ts[col].to_numpy(dtype=float)
+        bad_mask = ~np.isfinite(arr)
+        if np.any(bad_mask):
+            first_idx = int(np.flatnonzero(bad_mask)[0])
+            nonfinite_details.append(f"{col}[slot={first_idx}, count={int(np.sum(bad_mask))}]")
+    all_series_finite_ok = len(nonfinite_details) == 0
 
     pv_dc = ts["PV_DC_Avail_MW"].to_numpy(dtype=float)
     x = ts["PV_to_Grid_AC_MW"].to_numpy(dtype=float)
@@ -111,7 +140,15 @@ def _run_acceptance_audit(
     cell_dis = ts["Cell_Discharge_MW"].to_numpy(dtype=float)
     soc = ts["SOC_MWh"].to_numpy(dtype=float)
 
-    # 1. Independent cell power reconstruction from external y, m, d & efficiency chain (P1 #4)
+    def _safe_max(arr_list: List[np.ndarray]) -> float:
+        vals = []
+        for a in arr_list:
+            if not np.all(np.isfinite(a)):
+                return float("nan")
+            vals.append(float(np.max(a)))
+        return max(vals) if vals else 0.0
+
+    # 1. Independent cell power reconstruction from external y, m, d & efficiency chain
     if topo_mode == "AC":
         cell_ch_indep = phys.eta_ch_ac * (y + m)
         cell_dis_indep = (1.0 / phys.eta_dis_ac) * d
@@ -120,22 +157,20 @@ def _run_acceptance_audit(
         cell_ch_indep = phys.eta_batt_ch * phys.eta_dcdc_ch * a_indep
         cell_dis_indep = (1.0 / phys.eta_out) * d
 
-    max_cell_power_res = float(
-        max(np.max(np.abs(cell_ch - cell_ch_indep)), np.max(np.abs(cell_dis - cell_dis_indep)))
-    )
+    max_cell_power_res = _safe_max([np.abs(cell_ch - cell_ch_indep), np.abs(cell_dis - cell_dis_indep)])
 
     # 2. SOC recursion residual (computed from independent cell power, NOT trusting output cell columns)
     e_prev = np.concatenate([[phys.soc_init_mwh], soc[:-1]])
     soc_expected = e_prev + (cell_ch_indep - cell_dis_indep) * dt if phys.active else e_prev
-    max_soc_res = float(np.max(np.abs(soc - soc_expected)))
+    max_soc_res = _safe_max([np.abs(soc - soc_expected)])
 
     # 3. SOC bounds check
     soc_tol = AUDIT_THRESHOLDS["max_soc_residual_mwh"]
     soc_bounds_viol = int(
-        ((soc < phys.soc_min_mwh - soc_tol) | (soc > phys.soc_max_mwh + soc_tol)).sum()
+        ((~np.isfinite(soc)) | (soc < phys.soc_min_mwh - soc_tol) | (soc > phys.soc_max_mwh + soc_tol)).sum()
     )
 
-    # 4. Power balance residual (PV balance + POI export definition)
+    # 4. Power balance residual (PV balance + POI export definition + cell power consistency)
     if topo_mode == "AC":
         p_pv_inv = float(topo["poi_gen_limit_mw"]) if topo.get("pv_inverter_ac_limit_mw") is None else float(topo["pv_inverter_ac_limit_mw"])
         a_t = np.minimum(float(topo.get("pv_inverter_eff", 0.985)) * pv_dc, p_pv_inv)
@@ -145,7 +180,7 @@ def _run_acceptance_audit(
         x_res = np.abs(x - phys.eta_inv * z)
         pv_res = np.maximum(pv_res, x_res)
     poi_res = np.abs(s - (x + d))
-    max_power_res = float(max(np.max(pv_res), np.max(poi_res), max_cell_power_res))
+    max_power_res = _safe_max([pv_res, poi_res, np.abs(cell_ch - cell_ch_indep), np.abs(cell_dis - cell_dis_indep)])
 
     # 5. Battery port rated limits & local daily cycle limits
     tol = AUDIT_THRESHOLDS["power_mutex_tol_mw"]
@@ -175,10 +210,11 @@ def _run_acceptance_audit(
         local_dates = dataset.ts_local.date
         thru = cell_dis_indep * dt if phys.cycle_side == "cell_dc" else d * dt
         for d_val in pd.unique(local_dates):
-            if float(np.sum(thru[local_dates == d_val])) > daily_lim + soc_tol:
+            day_sum = float(np.sum(thru[local_dates == d_val]))
+            if (not np.isfinite(day_sum)) or (day_sum > daily_lim + soc_tol):
                 daily_cycle_viol_days += 1
 
-    # 6. Mutex & POI limit checks with unified tolerance (using independent cell power!)
+    # 6. Mutex & POI limit checks with unified tolerance
     mutex_enforced_ok = bool(cfg.get("solver", {}).get("enforce_mutex", True))
     simul_bess = int(((cell_ch_indep > tol) & (cell_dis_indep > tol)).sum())
     simul_poi = int(((s > tol) & (m > tol)).sum())
@@ -189,14 +225,43 @@ def _run_acceptance_audit(
     # 7. Closed-loop terminal SOC check
     soc_diff_abs = float(abs(soc[-1] - phys.soc_end_target_mwh)) if phys.active else 0.0
     if phys.active and phys.soc_end_mode == "equal":
-        closed_loop_ok = soc_diff_abs <= AUDIT_THRESHOLDS["max_closed_loop_soc_diff_mwh"]
+        closed_loop_ok = bool(
+            np.isfinite(soc_diff_abs) and (soc_diff_abs <= AUDIT_THRESHOLDS["max_closed_loop_soc_diff_mwh"])
+        )
     elif phys.active and phys.soc_end_mode == "min":
-        closed_loop_ok = soc[-1] >= phys.soc_end_target_mwh - AUDIT_THRESHOLDS["max_closed_loop_soc_diff_mwh"]
+        closed_loop_ok = bool(
+            np.isfinite(soc[-1]) and (soc[-1] >= phys.soc_end_target_mwh - AUDIT_THRESHOLDS["max_closed_loop_soc_diff_mwh"])
+        )
     else:
-        closed_loop_ok = True
+        closed_loop_ok = bool(np.isfinite(soc[-1])) if len(soc) > 0 else True
 
-    # 8. Revenue reconciliation diff (dispatch recomputed vs report summary)
+    # 8. Revenue finiteness, monthly-to-total consistency, and reconciliation diff
+    revs_all_finite = all(np.isfinite(v) for v in revenue_totals.values())
+    monthly_recon_ok = True
+    if revs_all_finite:
+        monthly_pairs = [
+            ("R0_Post_Tax_EUR", "r0_post"),
+            ("R1_Post_Tax_EUR", "r1_post"),
+            ("R2_Post_Tax_EUR", "r2_post"),
+            ("Delta_R_BESS_Post_Tax_EUR", "delta_bess_post"),
+            ("Delta_R_Topo_Post_Tax_EUR", "delta_topo_post"),
+            ("Delta_R_Total_Post_Tax_EUR", "delta_total_post"),
+        ]
+        for m_col, tot_key in monthly_pairs:
+            m_sum = float(monthly_df[m_col].sum())
+            if (not np.isfinite(m_sum)) or (abs(m_sum - revenue_totals[tot_key]) > AUDIT_THRESHOLDS["max_rev_recon_diff_eur"]):
+                monthly_recon_ok = False
+                break
+    else:
+        monthly_recon_ok = False
+
     rev_diff = float(abs(dispatch.recomputed_net_rev_eur - recomputed_report_rev_eur))
+    rev_recon_ok = bool(
+        revs_all_finite
+        and monthly_recon_ok
+        and np.isfinite(rev_diff)
+        and (rev_diff <= AUDIT_THRESHOLDS["max_rev_recon_diff_eur"])
+    )
 
     # 9. MIP gap & solver verification
     max_gap = dispatch.max_mip_gap
@@ -204,28 +269,32 @@ def _run_acceptance_audit(
         dispatch.all_windows_verified_optimal
         and dispatch.slot_coverage_exact
         and (max_gap is not None)
+        and np.isfinite(max_gap)
         and (max_gap <= AUDIT_THRESHOLDS["max_mip_gap"] + 1e-9)
     )
 
     checks = {
+        "all_series_finite_ok": all_series_finite_ok,
+        "revenues_finite_and_consistent_ok": bool(revs_all_finite and monthly_recon_ok),
         "solver_verified_and_mip_gap_ok": mip_gap_ok,
         "slot_coverage_exact_ok": dispatch.slot_coverage_exact,
         "mutex_enforced_ok": mutex_enforced_ok,
-        "soc_recursion_ok": max_soc_res <= AUDIT_THRESHOLDS["max_soc_residual_mwh"],
+        "soc_recursion_ok": bool(np.isfinite(max_soc_res) and max_soc_res <= AUDIT_THRESHOLDS["max_soc_residual_mwh"]),
         "soc_bounds_ok": soc_bounds_viol == 0,
-        "power_balance_ok": max_power_res <= AUDIT_THRESHOLDS["max_power_balance_residual_mw"],
+        "power_balance_ok": bool(np.isfinite(max_power_res) and max_power_res <= AUDIT_THRESHOLDS["max_power_balance_residual_mw"]),
         "bess_port_limits_ok": bess_port_viol == 0,
         "daily_cycle_limits_ok": daily_cycle_viol_days == 0,
         "bess_mutex_ok": simul_bess == 0,
         "poi_mutex_ok": simul_poi == 0,
         "poi_limits_ok": poi_viol == 0,
         "closed_loop_soc_ok": closed_loop_ok,
-        "revenue_reconciliation_ok": rev_diff <= AUDIT_THRESHOLDS["max_rev_recon_diff_eur"],
+        "revenue_reconciliation_ok": rev_recon_ok,
     }
 
     return {
         "all_passed": all(checks.values()),
         "checks": checks,
+        "nonfinite_details": nonfinite_details,
         "configured_mip_gap": dispatch.configured_mip_gap,
         "max_mip_gap": max_gap,
         "max_soc_residual_mwh": max_soc_res,
@@ -388,7 +457,21 @@ def compute_metrics(
     monthly["Delta_R_Total_Post_Tax_EUR"] = monthly["R2_Post_Tax_EUR"] - monthly["R0_Post_Tax_EUR"]
 
     # --- 6. §8 Independent acceptance audit ---
-    audit = _run_acceptance_audit(dataset, cfg, dispatch, r2_post_tax)
+    revenue_totals = {
+        "r0_pre": r0_sum["pre_tax_net_rev_eur"],
+        "r1_pre": r1_sum["pre_tax_net_rev_eur"],
+        "r2_pre": r2_pre_tax,
+        "delta_bess_pre": delta_r_bess_pre,
+        "delta_topo_pre": delta_r_topo_pre,
+        "delta_total_pre": delta_r_total_pre,
+        "r0_post": r0_sum["post_tax_net_rev_eur"],
+        "r1_post": r1_sum["post_tax_net_rev_eur"],
+        "r2_post": r2_post_tax,
+        "delta_bess_post": delta_r_bess_post,
+        "delta_topo_post": delta_r_topo_post,
+        "delta_total_post": delta_r_total_post,
+    }
+    audit = _run_acceptance_audit(dataset, cfg, dispatch, r2_post_tax, revenue_totals, monthly)
 
     # Tax metadata
     mkt = cfg["market"]

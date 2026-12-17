@@ -26,7 +26,7 @@
   - 显式支持 `energy_basis`（`rated_cell_dc` / `usable_cell_dc` / `deliverable_ac`）、`power_basis`（`pcs_ac` / `bus_dc` / `battery_dc`）及 `cycle_side`（`cell_dc` / `ac_export`）。
 - **四类弃光回收归因与 §8 硬性验收审计**：
   - 逐时相对 $R_1$ 分离逆变器削顶（$U_1$）、POI 限发（$U_2$）、调度禁送（$U_3$）、经济弃光（$U_4$）与正常光伏移峰（$Y_{\text{shift}}$）。
-  - 每次求解自动执行独立物理与求解审计：验证 `prob.status`、`prob.sol_status`、原生终止状态、MIP gap $\le 0.1\%$、SOC/功率残差 $\le 10^{-5}$、互斥与 POI 越限 0 时段、闭环差 $\le 10^{-5}$ 及收益重算差 $\le \text{€}0.01$。
+  - 每次求解自动执行独立物理与求解审计：校验全列有限性（阻断 `NaN`/`Inf`）、由外部功率独立反推电池端口/SOC 递推/上下界/当地日循环、校验 `prob.status` / `prob.sol_status` / HiGHS 及 CBC 原生终止与实测 MIP gap（$\le 0.1\%$）、单次时段覆盖、互斥与 POI 越限 0 时段、闭环差 $\le 10^{-5}$ 及月度/全期收益一致性（$\le \text{€}0.01$）。任一硬指标失败仍导出诊断文件，并由 CLI 返回**非零退出码 `2`**；主解或参考解未通过验收、或滚动回退整段时，滚动偏差字段置空并标明原因。
 
 ---
 
@@ -76,7 +76,7 @@ python -m pytest -v
 | 列名 | 必填 | 单位 | 说明 |
 |---|---|---|---|
 | `Timestamp` | 是 | ISO-8601 | 时段起点，推荐使用显式 UTC（如 `2026-04-01T00:00:00Z`）或带时区偏移；按 UTC 严格连续校验 |
-| `PV_DC_Avail_MW` | 是 | MW DC | 组件端未削顶、未限发的可用直流功率（AC/DC 及原站共用） |
+| `PV_DC_Avail_MW` | 是 | MW DC | 组件端未削顶、未限发的可用直流功率（AC/DC 及原站共用）；若使用旧列 `PV_Avail_MW` 须显式传入 `--confirm-legacy-pv-dc`（或配置 `project.confirm_legacy_pv_dc: true`），否则默认阻断 |
 | `DA_Price_EUR_MWh` | 是 | EUR/MWh | OMIE 日前现货电价（支持真实负电价） |
 | `POI_Gen_Limit_MW` | 否 | MW AC | 时变外送上限（支持部分限发；超过许可上限自动截断并告警） |
 | `POI_Dem_Limit_MW` | 否 | MW AC | 时变柔性购电授权上限（仅 `grid_allowed` 生效，超许可截断并告警） |
@@ -87,6 +87,6 @@ python -m pytest -v
 ## 输出说明
 
 结果默认保存至 `output/<项目名>_<时间戳>/`：
-- `<情景>_results.xlsx`：包含 `Market_Summary`（三类增量、税前/税后收益、归因与循环）、`Monthly_Summary`、`Acceptance_Audit`（§8 硬性指标校验）、`Rolling_vs_Full`（启用 `--compare-full` 时）、`Dispatch_Timeseries`、`Solver_Window_Log`（逐窗口求解器日志）与 `Config_Parameters`。
+- `<情景>_results.xlsx`：包含 `Market_Summary`（三类增量、税前/税后收益、归因与循环）、`Monthly_Summary`、`Acceptance_Audit`（§8 硬性指标校验）、`Rolling_vs_Full` / `Full_Ref_Audit` / `Full_Ref_Window_Log`（启用 `--compare-full` 时）、`Dispatch_Timeseries`、`Solver_Window_Log`（逐窗口求解器日志，含 `active_in_final` 与回溯替代追踪）与 `Config_Parameters`。
 - `<情景>_summary.json`：机器可读的完整汇总、审计结果与窗口日志。
 - `scenario_matrix_comparison.xlsx`（使用 `--matrix` 时）：4 情景横向对比表。

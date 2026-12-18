@@ -160,14 +160,20 @@ def _build_solver(
 ) -> tuple[pulp.LpSolver, str, str]:
     """Return (solver_instance, actual_backend_name, fallback_reason)."""
     requested = str(solver_cfg.get("name", "highs")).lower()
-    time_limit = int(solver_cfg.get("time_limit_sec", 180))
-    mip_gap = float(solver_cfg.get("mip_gap", 0.001))
+    raw_tl = solver_cfg.get("time_limit_sec", 180)
+    if raw_tl is None or isinstance(raw_tl, bool):
+        raise ValueError(f"solver.time_limit_sec must be a finite number > 0, got {raw_tl!r}.")
+    tl_val = float(raw_tl)
+    if not np.isfinite(tl_val) or tl_val <= 0.0:
+        raise ValueError(f"solver.time_limit_sec must be finite and > 0, got {raw_tl!r}.")
+    time_limit = tl_val
+    mip_gap = _resolve_nonneg_limit(solver_cfg.get("mip_gap"), 0.001, "solver.mip_gap")
     verbose = bool(solver_cfg.get("verbose", False))
 
     if requested == "highs":
         try:
             kwargs: Dict[str, Any] = {"msg": verbose, "timeLimit": time_limit}
-            if mip_gap > 0:
+            if mip_gap >= 0.0:
                 kwargs["gapRel"] = mip_gap
             solver = pulp.HiGHS(**kwargs)
             if solver.available():
@@ -179,7 +185,7 @@ def _build_solver(
         fallback_reason = ""
 
     kwargs = {"msg": verbose, "timeLimit": time_limit}
-    if mip_gap > 0:
+    if mip_gap >= 0.0:
         kwargs["gapRel"] = mip_gap
     if cbc_log_path:
         kwargs["logPath"] = cbc_log_path
@@ -258,14 +264,34 @@ def _solve_window(
     topo = cfg["topology"]
     topo_mode = phys.topology_mode
     allow_econ_curt = bool(cfg["market"].get("allow_economic_curtailment", True))
-    c_deg = float(cfg["bess"].get("deg_cost_eur_mwh", 0.0))
-    max_daily_cycles = cfg["bess"].get("max_daily_cycles")
+    if "deg_cost_eur_mwh" in cfg["bess"] and cfg["bess"]["deg_cost_eur_mwh"] is None:
+        raise ValueError("bess.deg_cost_eur_mwh must not be null.")
+    c_deg = _resolve_nonneg_limit(cfg["bess"].get("deg_cost_eur_mwh"), 0.0, "bess.deg_cost_eur_mwh")
+    raw_cyc = cfg["bess"].get("max_daily_cycles")
+    max_daily_cycles = (
+        None if raw_cyc is None else _resolve_nonneg_limit(raw_cyc, 0.0, "bess.max_daily_cycles")
+    )
 
     enforce_mutex = bool(solver_cfg.get("enforce_mutex", True))
-    mip_gap_limit = float(solver_cfg.get("mip_gap", 0.001))
+    if "mip_gap" in solver_cfg and solver_cfg["mip_gap"] is None:
+        raise ValueError("solver.mip_gap must not be null.")
+    mip_gap_limit = _resolve_nonneg_limit(solver_cfg.get("mip_gap"), 0.001, "solver.mip_gap")
     wt_policy = str(solver_cfg.get("window_terminal_policy", "free")).lower()
-    salvage_val = float(solver_cfg.get("terminal_salvage_eur_mwh", 0.0))
+    raw_salvage = solver_cfg.get("terminal_salvage_eur_mwh", 0.0)
+    if raw_salvage is None or isinstance(raw_salvage, bool):
+        raise ValueError(f"solver.terminal_salvage_eur_mwh must be finite numeric, got {raw_salvage!r}.")
+    salvage_val = float(raw_salvage)
+    if not np.isfinite(salvage_val):
+        raise ValueError(f"solver.terminal_salvage_eur_mwh must be finite, got {raw_salvage!r}.")
     wt_target_soc = solver_cfg.get("terminal_target_soc")
+    if wt_policy == "target_soc" and wt_target_soc is not None:
+        if isinstance(wt_target_soc, bool):
+            raise ValueError(f"solver.terminal_target_soc must be numeric, got {wt_target_soc!r}.")
+        wt_tgt_f = float(wt_target_soc)
+        if not np.isfinite(wt_tgt_f) or not (phys.soc_min - 1e-9 <= wt_tgt_f <= phys.soc_max + 1e-9):
+            raise ValueError(
+                f"solver.terminal_target_soc={wt_target_soc!r} outside [{phys.soc_min}, {phys.soc_max}]."
+            )
 
     pi_t = pricing["net_export_post_tax"]
     p_imp_t = pricing["net_import_cost"]
@@ -649,7 +675,9 @@ def solve_dispatch(
 
     solver_cfg = cfg.get("solver", {})
     requested_solver = str(solver_cfg.get("name", "highs")).lower()
-    configured_mip_gap = float(solver_cfg.get("mip_gap", 0.001))
+    if "mip_gap" in solver_cfg and solver_cfg["mip_gap"] is None:
+        raise ValueError("solver.mip_gap must not be null.")
+    configured_mip_gap = _resolve_nonneg_limit(solver_cfg.get("mip_gap"), 0.001, "solver.mip_gap")
     solve_mode = str(solve_mode_override or solver_cfg.get("solve_mode", "rolling_2d")).lower()
 
     raw_win = solver_cfg.get("window_days", 2)
@@ -688,7 +716,7 @@ def solve_dispatch(
     lookback_events = 0
     used_full_fallback = False
 
-    def _mark_superseded(replace_start: int, replace_end: int, by_idx: int) -> None:
+    def _mark_superseded(replace_start: int, replace_end: int, by_idx: int) -> List[WindowLog]:
         retained: List[WindowLog] = []
         for w in window_logs:
             if w.active_in_final and w.n_commit_slots > 0:
@@ -699,7 +727,7 @@ def solve_dispatch(
                     if w.commit_start_idx < replace_start:
                         retained.append(
                             WindowLog(
-                                window_idx=len(window_logs) + len(retained) + 1,
+                                window_idx=-1,
                                 backend=w.backend,
                                 fallback_reason=w.fallback_reason,
                                 start_idx=w.start_idx,
@@ -725,7 +753,7 @@ def solve_dispatch(
                     if w.commit_end_idx > replace_end:
                         retained.append(
                             WindowLog(
-                                window_idx=len(window_logs) + len(retained) + 1,
+                                window_idx=-1,
                                 backend=w.backend,
                                 fallback_reason=w.fallback_reason,
                                 start_idx=w.start_idx,
@@ -748,7 +776,7 @@ def solve_dispatch(
                                 note=f"retained_suffix_of_window_{w.window_idx}_after_lookback_{by_idx}",
                             )
                         )
-        window_logs.extend(retained)
+        return retained
 
     def _slice_pricing(s: int, e: int) -> Dict[str, np.ndarray]:
         return {
@@ -919,7 +947,7 @@ def solve_dispatch(
                 )
                 recovered = False
                 back_step = 1
-                while d_ptr - back_step >= 0:
+                while d_ptr > 0:
                     lb_day = max(0, d_ptr - back_step)
                     lb_start = day_bounds[lb_day][0]
                     lb_soc = day_start_soc[lb_day]
@@ -941,7 +969,7 @@ def solve_dispatch(
                     new_idx = len(window_logs)
                     if lb_res["feasible"]:
                         keep_n = commit_end - lb_start
-                        _mark_superseded(lb_start, commit_end, new_idx)
+                        retained_logs = _mark_superseded(lb_start, commit_end, new_idx)
                         for k in keys:
                             out_arrays[k][lb_start:commit_end] = lb_res[k][:keep_n]
                         for d_commit in range(lb_day, commit_end_day):
@@ -982,6 +1010,9 @@ def solve_dispatch(
                                 ),
                             )
                         )
+                        for r_log in retained_logs:
+                            r_log.window_idx = len(window_logs)
+                            window_logs.append(r_log)
                         d_ptr = commit_end_day
                         recovered = True
                         break

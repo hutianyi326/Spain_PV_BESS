@@ -16,7 +16,7 @@ from src.baseline import compute_baselines
 from src.data_loader import DataValidationError, _infer_and_verify_dt, load_config, load_timeseries
 from src.input_check import validate_inputs
 from src.metrics import compute_metrics, compute_rolling_gap
-from src.milp_core import parse_cbc_log, solve_dispatch
+from src.milp_core import _build_solver, parse_cbc_log, solve_dispatch
 from src.pricing import compute_ivpee_rates, resolve_bess_physics
 
 
@@ -733,3 +733,160 @@ def test_rereview_4_multiday_step_partial_lookback_preserves_coverage(tmp_path: 
     assert m["audit"]["all_passed"] is True, m["audit"]
     assert d.lookback_events >= 1
     assert any("retained_prefix" in w.note for w in d.window_logs if w.active_in_final)
+    assert [w.window_idx for w in d.window_logs] == list(range(len(d.window_logs)))
+
+
+# --- v1.1.3 Validation Hardening & Lookback Edge Regression Tests ---
+
+
+@pytest.mark.parametrize(
+    "section,key,bad_val",
+    [
+        ("bess", "energy_mwh", float("nan")),
+        ("bess", "energy_mwh", float("inf")),
+        ("bess", "energy_mwh", None),
+        ("bess", "energy_mwh", True),
+        ("bess", "power_mw", float("nan")),
+        ("bess", "power_mw", -5.0),
+        ("bess", "power_mw", "abc"),
+        ("bess", "power_mw", None),
+        ("bess", "power_ch_mw", -5.0),
+        ("bess", "power_ch_mw", float("nan")),
+        ("bess", "power_dis_mw", -2.0),
+        ("bess", "power_dis_mw", float("inf")),
+        ("bess", "max_daily_cycles", -1.0),
+        ("bess", "max_daily_cycles", float("nan")),
+        ("bess", "deg_cost_eur_mwh", -100.0),
+        ("bess", "deg_cost_eur_mwh", float("nan")),
+        ("bess", "soc_end_target", 0.99),
+        ("bess", "soc_end_target", float("nan")),
+        ("market", "sell_market_fee_eur_mwh", float("nan")),
+        ("market", "sell_market_fee_eur_mwh", -1.0),
+        ("market", "buy_market_fee_eur_mwh", -0.5),
+        ("market", "gen_access_toll_eur_mwh", -500.0),
+        ("market", "grid_charge_tariff_eur_mwh", -10.0),
+        ("market", "reference_year", True),
+        ("charge_mode", "poi_dem_permit_mw", float("nan")),
+        ("charge_mode", "poi_dem_permit_mw", float("inf")),
+        ("charge_mode", "poi_dem_default_mw", -1.0),
+        ("charge_mode", "poi_dem_default_mw", float("nan")),
+        ("solver", "mip_gap", -0.01),
+        ("solver", "mip_gap", float("nan")),
+        ("solver", "time_limit_sec", 0.0),
+        ("solver", "time_limit_sec", float("nan")),
+        ("solver", "terminal_salvage_eur_mwh", float("nan")),
+    ],
+)
+def test_v113_config_numeric_validation_rejects_bad_values(tmp_path: Path, base_cfg, section, key, bad_val):
+    ts = pd.date_range("2026-04-01T00:00:00Z", periods=4, freq="1h")
+    df = pd.DataFrame(
+        {
+            "Timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "PV_DC_Avail_MW": [10.0, 10.0, 0.0, 0.0],
+            "DA_Price_EUR_MWh": [-20.0, 10.0, 120.0, 120.0],
+        }
+    )
+    p = tmp_path / "cfg_val.csv"
+    df.to_csv(p, index=False)
+    ds = load_timeseries(p)
+
+    cfg = copy.deepcopy(base_cfg)
+    cfg[section][key] = bad_val
+    report = validate_inputs(ds, cfg)
+    assert not report.ok, f"Expected validation failure for {section}.{key}={bad_val!r}"
+
+    # Direct solve_dispatch must also fail cleanly with ValueError (never silent BESS shutdown or PulpError)
+    with pytest.raises(ValueError):
+        solve_dispatch(ds, cfg, solve_mode_override="full")
+
+
+def test_v113_terminal_target_soc_validation(tmp_path: Path, base_cfg):
+    ts = pd.date_range("2026-04-01T00:00:00Z", periods=24, freq="1h")
+    df = pd.DataFrame(
+        {
+            "Timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "PV_DC_Avail_MW": [0.0] * 24,
+            "DA_Price_EUR_MWh": [50.0] * 24,
+        }
+    )
+    p = tmp_path / "tgt_soc.csv"
+    df.to_csv(p, index=False)
+    ds = load_timeseries(p)
+
+    cfg = copy.deepcopy(base_cfg)
+    cfg["solver"]["window_terminal_policy"] = "target_soc"
+    cfg["solver"]["terminal_target_soc"] = 0.95  # exceeds soc_max=0.90
+    assert not validate_inputs(ds, cfg).ok
+
+
+def test_v113_mip_gap_zero_explicitly_passed():
+    s_highs, backend_h, _ = _build_solver({"name": "highs", "mip_gap": 0.0, "time_limit_sec": 30})
+    assert backend_h == "highs"
+    assert s_highs.gapRel == 0.0
+
+    s_cbc, backend_c, _ = _build_solver({"name": "cbc", "mip_gap": 0.0, "time_limit_sec": 30})
+    assert backend_c == "cbc"
+    assert s_cbc.optionsDict["gapRel"] == 0.0
+
+
+def test_v113_lookback_reaches_day_zero_for_non_power_of_two_d_ptr(tmp_path: Path, base_cfg):
+    # 6 days (d_ptr = 0..5), window_days=2, step_days=1, window_terminal_policy="target_soc"
+    # Force an intermediate-window lookback at d_ptr=3 (win days 3..4, NOT the final window!)
+    # where days 1, 2, 3, 4 are fully curtailed (flag=1) so only reaching back to day 0 can recover!
+    # Day 0 has negative price at hour 22 to charge above target_soc=0.10, then days 1-4 cannot export.
+    start_utc = pd.Timestamp("2026-04-01 00:00:00", tz="Europe/Madrid").tz_convert("UTC")
+    ts = pd.date_range(start_utc, periods=6 * 24, freq="1h")
+    prices = [0.0] * (6 * 24)
+    # Day 0 charges? Wait: with target_soc=0.10 on every window end, force via mocked infeasible on d_ptr=3
+    # for lb_day in (2, 1), succeeding at lb_day=0, so we directly prove the loop hits lb_day=0 instead of
+    # skipping straight to full fallback (days 0..5)!
+    df = pd.DataFrame(
+        {
+            "Timestamp": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "PV_DC_Avail_MW": [0.0] * (6 * 24),
+            "DA_Price_EUR_MWh": prices,
+        }
+    )
+    p = tmp_path / "lb_d0.csv"
+    df.to_csv(p, index=False)
+    ds = load_timeseries(p)
+
+    cfg = copy.deepcopy(base_cfg)
+    cfg["charge_mode"]["mode"] = "pv_only"
+    cfg["solver"]["solve_mode"] = "rolling_2d"
+    cfg["solver"]["window_days"] = 2
+    cfg["solver"]["step_days"] = 1
+
+    from src import milp_core
+
+    real_solve_win = milp_core._solve_window
+    seen_starts_for_day5_end = []
+
+    def _wrapped_solve_window(*args, **kwargs):
+        ts_loc = kwargs["ts_local"]
+        start_day = ts_loc[0].day
+        end_day = ts_loc[-1].day
+        if end_day == 5:  # window covering days 3..4 (Apr 4..5), i.e. d_ptr=3 (not final day Apr 6!)
+            seen_starts_for_day5_end.append(start_day)
+            if start_day in {4, 3, 2}:  # d_ptr=3 (Apr 4), lb=2 (Apr 3), lb=1 (Apr 2) -> fail
+                return {
+                    "feasible": False,
+                    "backend": "highs",
+                    "fallback_reason": "",
+                    "status": "Infeasible",
+                    "sol_status": "Infeasible",
+                    "native_status": "kInfeasible",
+                    "actual_mip_gap": None,
+                    "verified_optimal": False,
+                    "solve_time_sec": 0.0,
+                }
+        return real_solve_win(*args, **kwargs)
+
+    with mock.patch("src.milp_core._solve_window", side_effect=_wrapped_solve_window):
+        res = solve_dispatch(ds, cfg)
+
+    assert seen_starts_for_day5_end == [4, 3, 2, 1]  # Must try Apr 1 (lb_day=0)!
+    assert res.used_full_fallback is False  # Recovered via lb_day=0 without falling back to full 6 days
+    assert res.lookback_events == 1
+    assert res.slot_coverage_exact is True
+    assert [w.window_idx for w in res.window_logs] == list(range(len(res.window_logs)))

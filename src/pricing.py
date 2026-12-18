@@ -82,16 +82,18 @@ def compute_ivpee_rates(ts_local: pd.DatetimeIndex, market_cfg: Dict[str, Any]) 
 
     if mode == "fixed":
         fixed_r = market_cfg.get("fixed_ivpee_rate")
-        if fixed_r is None:
-            raise ValueError("market.fixed_ivpee_rate must be set when ivpee_mode='fixed'.")
-        return np.full(len(ts_local), float(fixed_r), dtype=float)
+        if fixed_r is None or isinstance(fixed_r, bool):
+            raise ValueError("market.fixed_ivpee_rate must be set to a number in [0, 1) when ivpee_mode='fixed'.")
+        r_val = float(fixed_r)
+        if not np.isfinite(r_val) or not (0.0 <= r_val < 1.0):
+            raise ValueError(f"market.fixed_ivpee_rate must be finite and in [0, 1), got {fixed_r!r}.")
+        return np.full(len(ts_local), r_val, dtype=float)
 
     if mode == "reference_year":
         ref_yr = market_cfg.get("reference_year")
-        if ref_yr is None or int(ref_yr) < 2026:
-            raise ValueError(f"market.reference_year must be >= 2026, got {ref_yr}.")
-        yr = int(ref_yr)
-        return np.array([_rate_for_year_quarter(yr, int(q)) for q in quarters], dtype=float)
+        if ref_yr is None or isinstance(ref_yr, bool) or not isinstance(ref_yr, int) or ref_yr < 2026:
+            raise ValueError(f"market.reference_year must be an integer >= 2026, got {ref_yr!r}.")
+        return np.array([_rate_for_year_quarter(ref_yr, int(q)) for q in quarters], dtype=float)
 
     if mode == "calendar":
         years = ts_local.year.to_numpy(dtype=int)
@@ -111,10 +113,18 @@ def compute_market_prices(
     """Unified pricing & tax calculation shared by baseline, MILP, and metrics."""
     da = np.asarray(da_price, dtype=float)
     k_t = compute_ivpee_rates(ts_local, market_cfg)
-    f_sell = float(market_cfg.get("sell_market_fee_eur_mwh", 0.03))
-    f_buy = float(market_cfg.get("buy_market_fee_eur_mwh", 0.03))
-    g_toll = float(market_cfg.get("gen_access_toll_eur_mwh", 0.50))
-    h_grid = float(market_cfg.get("grid_charge_tariff_eur_mwh", 0.0))
+    f_sell = _resolve_nonneg_limit(
+        market_cfg.get("sell_market_fee_eur_mwh"), 0.03, "market.sell_market_fee_eur_mwh"
+    )
+    f_buy = _resolve_nonneg_limit(
+        market_cfg.get("buy_market_fee_eur_mwh"), 0.03, "market.buy_market_fee_eur_mwh"
+    )
+    g_toll = _resolve_nonneg_limit(
+        market_cfg.get("gen_access_toll_eur_mwh"), 0.50, "market.gen_access_toll_eur_mwh"
+    )
+    h_grid = _resolve_nonneg_limit(
+        market_cfg.get("grid_charge_tariff_eur_mwh"), 0.0, "market.grid_charge_tariff_eur_mwh"
+    )
 
     pos_da = np.maximum(da, 0.0)
     tax_per_mwh = k_t * pos_da
@@ -140,9 +150,28 @@ def _resolve_nonneg_limit(val: Any, default_val: float, name: str) -> float:
     """Return float(default_val) ONLY when val is None; explicit 0.0 is strictly preserved."""
     if val is None:
         return float(default_val)
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be numeric (not bool), got {val!r}.")
     out = float(val)
     if not np.isfinite(out) or out < 0.0:
         raise ValueError(f"{name} must be finite and >= 0, got {val!r}.")
+    return out
+
+
+def _resolve_unit_interval(val: Any, default_val: float, name: str, *, min_inclusive: bool = False, max_inclusive: bool = True) -> float:
+    """Resolve a finite scalar within (0, 1], [0, 1), or [0, 1]."""
+    raw = default_val if val is None else val
+    if isinstance(raw, bool):
+        raise ValueError(f"{name} must be numeric (not bool), got {raw!r}.")
+    out = float(raw)
+    if not np.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {raw!r}.")
+    lo_ok = (out >= 0.0) if min_inclusive else (out > 0.0)
+    hi_ok = (out <= 1.0) if max_inclusive else (out < 1.0)
+    if not (lo_ok and hi_ok):
+        lb = "[" if min_inclusive else "("
+        rb = "]" if max_inclusive else ")"
+        raise ValueError(f"{name} must be in {lb}0, 1{rb}, got {raw!r}.")
     return out
 
 
@@ -228,22 +257,26 @@ def resolve_bess_physics(cfg: Dict[str, Any]) -> ResolvedBessPhysics:
     topo_mode = str(topo["mode"]).upper()
     bess = cfg["bess"]
 
-    eta_ch_ac = float(bess.get("eta_ch_ac", 0.92))
-    eta_dis_ac = float(bess.get("eta_dis_ac", 0.92))
-    eta_inv = float(topo.get("shared_inverter_eff", 0.985))
-    eta_rect = float(topo.get("shared_inverter_rect_eff", 0.985))
-    eta_dcdc_ch = float(topo.get("bess_dcdc_ch_eff", 0.99))
-    eta_dcdc_dis = float(topo.get("bess_dcdc_dis_eff", 0.99))
-    eta_batt_ch = float(bess.get("eta_batt_ch", 0.94))
-    eta_batt_dis = float(bess.get("eta_batt_dis", 0.94))
+    eta_ch_ac = _resolve_unit_interval(bess.get("eta_ch_ac"), 0.92, "bess.eta_ch_ac")
+    eta_dis_ac = _resolve_unit_interval(bess.get("eta_dis_ac"), 0.92, "bess.eta_dis_ac")
+    eta_inv = _resolve_unit_interval(topo.get("shared_inverter_eff"), 0.985, "topology.shared_inverter_eff")
+    eta_rect = _resolve_unit_interval(topo.get("shared_inverter_rect_eff"), 0.985, "topology.shared_inverter_rect_eff")
+    eta_dcdc_ch = _resolve_unit_interval(topo.get("bess_dcdc_ch_eff"), 0.99, "topology.bess_dcdc_ch_eff")
+    eta_dcdc_dis = _resolve_unit_interval(topo.get("bess_dcdc_dis_eff"), 0.99, "topology.bess_dcdc_dis_eff")
+    eta_batt_ch = _resolve_unit_interval(bess.get("eta_batt_ch"), 0.94, "bess.eta_batt_ch")
+    eta_batt_dis = _resolve_unit_interval(bess.get("eta_batt_dis"), 0.94, "bess.eta_batt_dis")
 
     eta_out = eta_dis_ac if topo_mode == "AC" else (eta_batt_dis * eta_dcdc_dis * eta_inv)
 
-    soc_min = float(bess.get("soc_min", 0.10))
-    soc_max = float(bess.get("soc_max", 0.90))
+    soc_min = _resolve_unit_interval(bess.get("soc_min"), 0.10, "bess.soc_min", min_inclusive=True)
+    soc_max = _resolve_unit_interval(bess.get("soc_max"), 0.90, "bess.soc_max", min_inclusive=True)
+    if not (soc_min < soc_max):
+        raise ValueError(f"SOC bounds must satisfy soc_min < soc_max (got {soc_min}, {soc_max}).")
     dod = soc_max - soc_min
 
-    e_input = float(bess.get("energy_mwh", 0.0))
+    if "energy_mwh" in bess and bess["energy_mwh"] is None:
+        raise ValueError("bess.energy_mwh must not be null.")
+    e_input = _resolve_nonneg_limit(bess.get("energy_mwh"), 0.0, "bess.energy_mwh")
     e_basis = str(bess.get("energy_basis", "rated_cell_dc")).lower()
     if e_basis == "rated_cell_dc":
         e_rated = e_input
@@ -258,16 +291,26 @@ def resolve_bess_physics(cfg: Dict[str, Any]) -> ResolvedBessPhysics:
     soc_min_mwh = soc_min * e_rated
     soc_max_mwh = soc_max * e_rated
 
-    soc_init = soc_min if bess.get("soc_init") is None else float(bess["soc_init"])
+    soc_init = _resolve_unit_interval(bess.get("soc_init"), soc_min, "bess.soc_init", min_inclusive=True)
+    if not (soc_min - 1e-9 <= soc_init <= soc_max + 1e-9):
+        raise ValueError(f"bess.soc_init={soc_init} outside [{soc_min}, {soc_max}].")
     soc_init_mwh = soc_init * e_rated
     soc_end_mode = str(bess.get("soc_end_mode", "equal")).lower()
-    soc_end_target = soc_init if bess.get("soc_end_target") is None else float(bess["soc_end_target"])
+    soc_end_target = _resolve_unit_interval(
+        bess.get("soc_end_target"), soc_init, "bess.soc_end_target", min_inclusive=True
+    )
+    if not (soc_min - 1e-9 <= soc_end_target <= soc_max + 1e-9):
+        raise ValueError(f"bess.soc_end_target={soc_end_target} outside [{soc_min}, {soc_max}].")
     soc_end_target_mwh = soc_end_target * e_rated
 
-    p_nom = float(bess.get("power_mw", 0.0))
-    p_ch_nom = p_nom if bess.get("power_ch_mw") is None else float(bess["power_ch_mw"])
-    p_dis_nom = p_nom if bess.get("power_dis_mw") is None else float(bess["power_dis_mw"])
-    delta_fcr = float(bess.get("delta_fcr", 0.015))
+    if "power_mw" in bess and bess["power_mw"] is None:
+        raise ValueError("bess.power_mw must not be null.")
+    p_nom = _resolve_nonneg_limit(bess.get("power_mw"), 0.0, "bess.power_mw")
+    p_ch_nom = _resolve_nonneg_limit(bess.get("power_ch_mw"), p_nom, "bess.power_ch_mw")
+    p_dis_nom = _resolve_nonneg_limit(bess.get("power_dis_mw"), p_nom, "bess.power_dis_mw")
+    delta_fcr = _resolve_unit_interval(
+        bess.get("delta_fcr"), 0.015, "bess.delta_fcr", min_inclusive=True, max_inclusive=False
+    )
     p_ch_eff = (1.0 - delta_fcr) * p_ch_nom
     p_dis_eff = (1.0 - delta_fcr) * p_dis_nom
     power_basis = str(bess.get("power_basis", "pcs_ac")).lower()
